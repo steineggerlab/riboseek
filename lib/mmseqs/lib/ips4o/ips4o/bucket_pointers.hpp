@@ -83,7 +83,11 @@ class Sorter<Cfg>::BucketPointers {
     template <bool kAtomic>
     std::pair<diff_t, diff_t> incWrite() {
         if (kAtomic) {
-            const auto p = __atomic_fetch_add(&all_, Cfg::kBlockSize, __ATOMIC_RELAXED);
+            // RIBOSEEK: sequentially consistent (was relaxed).  On a weakly ordered CPU (aarch64) a relaxed claim
+            // followed by the acquire load in isReading() may be reordered, so a writer can see no reader and
+            // overwrite a block another thread is still reading: duplicated / lost elements in ~0.5% of parallel
+            // sorts of 26M elements on 20 threads (DGX Spark), none in 1200 sorts with seq_cst
+            const auto p = __atomic_fetch_add(&all_, Cfg::kBlockSize, __ATOMIC_SEQ_CST);
             const diff_t w = p & kMask;
             const diff_t r = (p >> kShift);
             return {w, r};
@@ -102,9 +106,9 @@ class Sorter<Cfg>::BucketPointers {
         if (kAtomic) {
             // Must not be moved after the following fetch_sub, as that could lead to
             // another thread writing to our block, because isReading() returns false.
-            num_reading_.fetch_add(1, std::memory_order_acquire);
+            num_reading_.fetch_add(1, std::memory_order_seq_cst);  // RIBOSEEK: was acquire
             const auto p = __atomic_fetch_sub(&all_,
-                    static_cast<atomic_type>(Cfg::kBlockSize) << kShift, __ATOMIC_RELAXED);
+                    static_cast<atomic_type>(Cfg::kBlockSize) << kShift, __ATOMIC_SEQ_CST);  // RIBOSEEK: was relaxed
             const diff_t w = p & kMask;
             const diff_t r = (p >> kShift) & ~(Cfg::kBlockSize - 1);
             return {w, r};
@@ -128,7 +132,7 @@ class Sorter<Cfg>::BucketPointers {
      */
     bool isReading() {
         // synchronize with threads currently reading from this bucket
-        return num_reading_.load(std::memory_order_acquire) != 0;
+        return num_reading_.load(std::memory_order_seq_cst) != 0;  // RIBOSEEK: was acquire
     }
 
  private:

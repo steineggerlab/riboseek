@@ -4,8 +4,13 @@ set(rnautils_source_files
     rnautils/GenerateCm.cpp
     rnautils/splitstrand.cpp
     rnautils/DinucDb.cpp
+    rnautils/StrandClust.cpp
     rnautils/EnvAlign.cpp
     rnautils/RedKmerMatcher.cpp
+    rnautils/SeqStoreTools.cpp
+    rnautils/SeqStorePairs.cpp
+    rnautils/SeqStoreKmers.cpp
+    rnautils/SeqStoreClust.cpp
     rnautils/RnaAlign.cpp
     rnautils/RnaGcStat.cpp
     rnautils/FragmentMerge.cpp

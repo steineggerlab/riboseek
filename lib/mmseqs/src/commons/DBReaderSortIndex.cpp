@@ -64,6 +64,31 @@ void DBReader<DBKeyType>::sortIndex(bool isSortedById) {
         }
         // sort sortedIndices based on index.id:
         SORT_PARALLEL(sortedIndices, sortedIndices + size, sortIndecesById(index));
+#ifdef RIBOSEEK
+        // the in-place re-order below loops forever unless sortedIndices is a permutation; the parallel sort was seen
+        // to return a broken one (nondeterministic, nearly sorted index of a 2-split redkmermatcher run): check it and
+        // fall back to a serial sort
+        {
+            std::vector<bool> seen(size, false);
+            bool valid = true;
+            for (size_t i = 0; i < size && valid; ++i) {
+                const size_t k = sortedIndices[i];
+                if (k >= size || seen[k] || (i > 0 && index[sortedIndices[i - 1]].id > index[k].id)) {
+                    valid = false;
+                } else {
+                    seen[k] = true;
+                }
+            }
+            if (valid == false) {
+                Debug(Debug::WARNING) << "Parallel index sort returned an invalid order for " << size
+                                      << " entries; sorting serially\n";
+                for (size_t i = 0; i < size; ++i) {
+                    sortedIndices[i] = i;
+                }
+                std::stable_sort(sortedIndices, sortedIndices + size, sortIndecesById(index));
+            }
+        }
+#endif
 
         // re-order will destroy sortedIndices so copy it, if needed:
         if (accessType == SORT_BY_LINE) {

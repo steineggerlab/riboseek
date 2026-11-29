@@ -2,4 +2,14 @@ set(commons_source_files
     commons/RnaFoldingBridge.h
     commons/DinucleotideMapping.h
     commons/DinucleotideMapping.cpp
+    commons/PackedNt.h
+    commons/BlastNtDb.h
+    commons/SeedDiagGpu.h
+    commons/A2cGpu.h
+    commons/KmerGpu.h
+    commons/GpuMem.h
+    commons/SeqStore.h
+    commons/RecordBuckets.h
+    commons/SeedDiagFilter.h
+    commons/SeedDiagFilter.cpp
     PARENT_SCOPE)

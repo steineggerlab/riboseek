@@ -41,7 +41,19 @@ public:
         return evaluer.area( score, seqLength, dbResCount );
     }
 
+#ifdef RIBOSEEK
+    // riboseek: an E-value override, e.g. the dinucleotide per-query MLP in align2clust. It is per object, so a
+    // per-thread copy can carry the current query's features in ctx; every E-value of that copy goes through it.
+    typedef double (*EvalueHook)(void *ctx, double score, double seqLength);
+    void setEvalueHook(EvalueHook h, void *ctx) { hook = h; hookCtx = ctx; }
+#endif
+
     inline double computeEvalue(double score, double seqLength) {
+#ifdef RIBOSEEK
+        if (hook != NULL) {
+            return hook(hookCtx, score, seqLength);
+        }
+#endif
         const double epa = evaluer.evaluePerArea( score );
         if (useRnaCorrection) {
             const double a = area( score, seqLength ) * (bothStrands ? 2.0 : 1.0);
@@ -180,6 +192,10 @@ private:
     const bool bothStrands;
     const bool useRnaCorrection;
     double logK;
+#ifdef RIBOSEEK
+    EvalueHook hook = NULL;
+    void *hookCtx = NULL;
+#endif
 
     struct EvalueParameters {
         const std::string matrixName;

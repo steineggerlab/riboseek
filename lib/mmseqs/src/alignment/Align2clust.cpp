@@ -16,9 +16,41 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
+#include <memory>
 #include <algorithm>
 
 #ifdef RIBOSEEK
+// riboseek's per-query E-value model for dinucleotide scoring, the one rnaalign reports (header-only)
+#include "../../../../src/rnautils/RnaEvalueComputation.h"
+#include "../../../../src/rnautils/TargetGcStat.h"
+#include "../../../../src/commons/A2cGpu.h"
+
+// Per-thread state of the MLP E-value: the current query's features (rnaalign's sequence-query inputs: GC,
+// length, within-query GC sd over HETW-nt windows; neff 0) and the model's per-query (lambda, mu) cache
+struct A2cRnaEvalue {
+    RnaEvalueComputation *rna;
+    RnaEvalueComputation::QueryEvalueCache cache;
+    double gc, len, het;
+};
+static double a2cRnaEvalue(void *ctx, double score, double) {
+    A2cRnaEvalue *c = static_cast<A2cRnaEvalue *>(ctx);
+    return c->rna->nnEvalue(score, c->len, c->gc, 0.0, &c->cache, c->het);
+}
+// features from the query's nucleotides (forward rep, before the dinucleotide encoding)
+static void a2cQueryFeatures(A2cRnaEvalue &c, const char *seq, size_t len, std::vector<char> &isGc) {
+    isGc.resize(len);
+    size_t gc = 0;
+    for (size_t i = 0; i < len; i++) {
+        const char ch = seq[i] & static_cast<char>(~0x20);
+        isGc[i] = (ch == 'G' || ch == 'C');
+        gc += isGc[i];
+    }
+    c.gc = (len > 0) ? (double) gc / (double) len : 0.5;
+    c.len = (double) len;
+    c.het = RnaEvalueComputation::windowGcSd(isGc, EvalueModelSeq4::HETW);
+}
+
 // Nucleotide identities in a gapless alignment of dinucleotide-encoded sequences, working on
 // the raw letters rather than on numeric codes. See Matcher::countNucIdentities for why it is
 // the first nucleotide of each dinucleotide letter that gets compared.
@@ -97,6 +129,264 @@ static void encodeDinuc(const char *seq, size_t len, std::string &out) {
 static bool lineIsReverse(const char *line) {
     while (*line != '\0' && *line != '\t' && *line != '\n') line++;
     return *line == '\t' && line[1] == '1';
+}
+#endif
+
+#ifdef OPENMP
+#include <omp.h>
+#endif
+
+#ifdef RIBOSEEK
+// First-level pair decisions on the GPU (A2cGpu.h), streamed beside the alignment loop: every pair of the prefilter
+// db, laid out in the loop's query order (query at loop position i: pairs start[i] .. start[i + 1], in line order),
+// gets REJECT / ACCEPT / BANDED (/ BANDED_ACCEPT / BANDED_REJECT). A thread classifies them chunk by chunk and
+// publishes how far it got (done); the loop waits for a query's pairs only when it gets ahead. Pairs not classified
+// (the GPU failed) stay BANDED, the CPU path. The dinucleotide letter states, their scores (the ASCII matrix the
+// ungapped alignment reads) and identities come from encodeDinuc and the matrix here; the E-value test becomes a
+// per-query minimum score, searched with the same E-value function (it falls with the score).
+struct A2cGpuRun {
+    std::vector<size_t> start;
+    std::vector<uint8_t> cls;
+    std::vector<uint32_t> q, t;
+    std::vector<uint16_t> d;
+    std::vector<int32_t> minScore;
+    std::vector<int32_t> *dbg = NULL;
+    PackedNt packed;
+    A2cGpu gpu;
+    std::thread worker;
+    std::atomic<size_t> done{0};
+    std::string err;
+    double prepare = 0, pack = 0, init = 0;
+
+    // waits until the pairs of loop position i are classified
+    void wait(size_t i) const {
+        const size_t need = start[i + 1];
+        while (done.load(std::memory_order_acquire) < need) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    void join() {
+        if (worker.joinable()) worker.join();
+    }
+};
+
+// order: the alnDbr id of each loop position. Returns why it is off, or "" once the classification runs.
+static std::string a2cGpuStage(DBReader<unsigned int> *seqDbr, DBReader<unsigned int> &alnDbr, bool reversePref,
+                               BaseMatrix *subMat, const SubstitutionMatrix::FastMatrix &fastMatrix,
+                               EvalueComputation &evaluer, RnaEvalueComputation *rnaEvaluer, Parameters &par,
+                               float scorePerColThreshold, bool ungappedOnly, int32_t xDrop,
+                               const std::vector<size_t> &order, A2cGpuRun &run) {
+    std::vector<size_t> &start = run.start;
+    std::vector<uint8_t> &cls = run.cls;
+    Timer timer;
+    const int threads = par.threads;
+    const size_t nSeq = seqDbr->getSize();
+    // soft-masked (lowercase) letters encode into lowercase dinucleotide letters: those stay on the CPU
+    size_t lower = 0;
+#pragma omp parallel for schedule(dynamic, 10000) num_threads(threads) reduction(+:lower)
+    for (size_t id = 0; id < nSeq; id++) {
+        int thread = 0;
+#ifdef OPENMP
+        thread = omp_get_thread_num();
+#endif
+        const char *seq = seqDbr->getData(id, thread);
+        const size_t len = seqDbr->getSeqLen(id);
+        for (size_t i = 0; i < len; i++) lower += islower(static_cast<unsigned char>(seq[i])) != 0;
+    }
+    if (lower > 0) return "soft-masked (lowercase) letters in the input";
+    // letter of each state (first nucleotide * 5 + second, 4 = none), through encodeDinuc itself
+    const int S = A2cGpu::STATES;
+    char letter[A2cGpu::STATES];
+    const char *acgt = "ACGT";
+    for (int a = 0; a < 5; a++) {
+        for (int b = 0; b < 5; b++) {
+            std::string raw(1, a < 4 ? acgt[a] : 'N'), enc;
+            if (b < 4) raw += acgt[b];
+            encodeDinuc(raw.c_str(), raw.size(), enc);
+            letter[a * 5 + b] = enc[0];
+        }
+    }
+    for (int x = 0; x < S; x++) {
+        for (int y = x + 1; y < S; y++) {
+            if (letter[x] == letter[y]) return "dinucleotide letters not distinct";
+        }
+    }
+    std::vector<int> score(S * S);
+    std::vector<uint8_t> ident(S * S);
+    for (int x = 0; x < S; x++) {
+        for (int y = 0; y < S; y++) {
+            const unsigned char lx = static_cast<unsigned char>(letter[x]), ly = static_cast<unsigned char>(letter[y]);
+            score[x * S + y] = fastMatrix.matrix[lx][ly];
+            const unsigned char ux = lx & static_cast<unsigned char>(~0x20), uy = ly & static_cast<unsigned char>(~0x20);
+            if (subMat->num2firstnuc != NULL) {
+                const unsigned char qn = subMat->num2firstnuc[subMat->aa2num[ux]], tn = subMat->num2firstnuc[subMat->aa2num[uy]];
+                ident[x * S + y] = (qn == tn && qn != subMat->firstnucAny);
+            } else {
+                ident[x * S + y] = (ux == uy);
+            }
+        }
+    }
+    // the pairs, in loop order
+    const size_t nAln = order.size();
+    start.assign(nAln + 1, 0);
+#pragma omp parallel for schedule(dynamic, 10000) num_threads(threads)
+    for (size_t i = 0; i < nAln; i++) {
+        int thread = 0;
+#ifdef OPENMP
+        thread = omp_get_thread_num();
+#endif
+        char *data = alnDbr.getData(order[i], thread);
+        size_t c = 0;
+        while (*data != '\0') {
+            c++;
+            data = Util::skipLine(data);
+        }
+        start[i + 1] = c;
+    }
+    for (size_t i = 0; i < nAln; i++) start[i + 1] += start[i];
+    const size_t n = start[nAln];
+    std::vector<uint32_t> &q = run.q, &t = run.t;
+    std::vector<uint16_t> &d = run.d;
+    std::vector<int32_t> &minScore = run.minScore;
+    q.resize(n);
+    t.resize(n);
+    d.resize(n);
+    minScore.assign(nSeq, INT32_MAX);
+    size_t badKeys = 0;
+#pragma omp parallel num_threads(threads) reduction(+:badKeys)
+    {
+        int thread = 0;
+#ifdef OPENMP
+        thread = omp_get_thread_num();
+#endif
+        EvalueComputation te(evaluer);
+        A2cRnaEvalue ctx;
+        ctx.rna = rnaEvaluer; ctx.gc = 0.5; ctx.len = 1; ctx.het = 0;
+        std::vector<char> isGc;
+        if (rnaEvaluer != NULL) te.setEvalueHook(a2cRnaEvalue, &ctx);
+#pragma omp for schedule(dynamic, 1000)
+        for (size_t i = 0; i < nAln; i++) {
+            const DBKeyType qKey = alnDbr.getDbKey(order[i]);
+            const size_t qId = seqDbr->getId(qKey);
+            if (qId == UINT_MAX) { badKeys++; continue; }
+            char *data = alnDbr.getData(order[i], thread);
+            size_t k = start[i];
+            bool other = false;
+            while (*data != '\0') {
+                const hit_t hit = QueryMatcher::parsePrefilterHit(data);
+                const size_t tId = seqDbr->getId(hit.seqId);
+                if (tId == UINT_MAX) badKeys++;
+                q[k] = static_cast<uint32_t>(qId);
+                t[k] = static_cast<uint32_t>(tId == UINT_MAX ? qId : tId) | ((reversePref && hit.prefScore < 0) ? A2cGpu::REVERSE : 0);
+                d[k] = hit.diagonal;
+                other = other || (hit.seqId != qKey);
+                k++;
+                data = Util::skipLine(data);
+            }
+            if (other == false) continue;
+            // smallest ungapped score whose E-value passes (BlockAligner::ungappedAlign: computeEvalue(score, query L))
+            const char *qSeq = seqDbr->getData(qId, thread);
+            const size_t qLen = seqDbr->getSeqLen(qId);
+            if (rnaEvaluer != NULL) a2cQueryFeatures(ctx, qSeq, qLen, isGc);
+            const double qL = static_cast<double>(static_cast<int>(qLen));
+            auto passes = [&](unsigned int sc) { return te.computeEvalue(sc, qL) <= par.evalThr; };
+            int32_t ms = INT32_MAX;
+            if (passes(0)) {
+                ms = 0;
+            } else {
+                unsigned int lo = 0, hi = 1;
+                while (hi < (1u << 24) && passes(hi) == false) { lo = hi; hi *= 2; }
+                if (hi < (1u << 24)) {
+                    while (hi - lo > 1) {
+                        const unsigned int mid = lo + (hi - lo) / 2;
+                        if (passes(mid)) hi = mid; else lo = mid;
+                    }
+                    ms = static_cast<int32_t>(hi);
+                }
+            }
+            minScore[qId] = ms;
+        }
+    }
+    if (badKeys > 0) return SSTR(badKeys) + " prefilter keys not in the sequence db";
+    const double prepare = timer.getTimediff();
+    PackedNt &packed = run.packed;
+    packed.build(*seqDbr, threads);
+    const double packTime = timer.getTimediff() - prepare;
+    A2cGpu &gpu = run.gpu;
+    A2cGpu::Criteria cr;
+    cr.covThr = par.covThr;
+    cr.covMode = par.covMode;
+    cr.seqIdThr = par.seqIdThr;
+    cr.seqIdMode = par.seqIdMode;
+    cr.alnLenThr = par.alnLenThr;
+    cr.scorePerColThr = scorePerColThreshold;
+    cr.ungappedOnly = ungappedOnly;
+    // the banded alignment too (RIBOSEEK_A2C_GPU_BANDED=0: the CPU's block aligner): BlockAligner's gaps and X-drop,
+    // the query bias from the numeric matrix
+    A2cGpu::Banded bd;
+    const char *bandedEnv = getenv("RIBOSEEK_A2C_GPU_BANDED");
+    bd.on = !(bandedEnv != NULL && *bandedEnv == '0');
+    bd.gapOpen = static_cast<int8_t>(-par.gapOpen.values.aminoacid());
+    bd.gapExtend = static_cast<int8_t>(-par.gapExtend.values.aminoacid());
+    bd.xDrop = xDrop;
+    const char *xIterEnv = getenv("RIBOSEEK_A2C_GPU_XITER");
+    if (xIterEnv != NULL && *xIterEnv != '\0') bd.xDropIter = atoi(xIterEnv);
+    bd.compBias = par.compBiasCorrection;
+    bd.compBiasScale = par.compBiasCorrectionScale;
+    bd.alphabetSize = subMat->alphabetSize;
+    uint8_t numOfState[A2cGpu::STATES];
+    for (int x = 0; x < S; x++) numOfState[x] = static_cast<uint8_t>(subMat->aa2num[static_cast<unsigned char>(letter[x])]);
+    std::vector<short> sub(subMat->alphabetSize * subMat->alphabetSize);
+    for (int a = 0; a < subMat->alphabetSize; a++) {
+        for (int b = 0; b < subMat->alphabetSize; b++) sub[a * subMat->alphabetSize + b] = subMat->subMatrix[a][b];
+    }
+    bd.numOfState = numOfState;
+    bd.subMatrix = sub.data();
+    bd.pBack = subMat->pBack;
+    size_t budget = static_cast<size_t>(8) << 30;
+    const char *memEnv = getenv("RIBOSEEK_GPU_MEM");
+    if (memEnv != NULL && *memEnv != '\0') {
+        char *end = NULL;
+        double v = strtod(memEnv, &end);
+        if (end != NULL && (*end == 'G' || *end == 'g')) v *= 1024.0 * 1024 * 1024;
+        if (end != NULL && (*end == 'M' || *end == 'm')) v *= 1024.0 * 1024;
+        if (v > 0) budget = static_cast<size_t>(v);
+    }
+    std::string err;
+    if (gpu.init(packed, score.data(), ident.data(), minScore.data(), cr, bd, budget, static_cast<size_t>(8) << 20, err) == false) {
+        return "GPU: " + err;
+    }
+    run.prepare = prepare;
+    run.pack = packTime;
+    run.init = timer.getTimediff() - prepare - packTime;
+    cls.assign(n, A2cGpu::BANDED);
+    if (run.dbg != NULL) run.dbg->assign(n * A2cGpu::DEBUG_INTS, 0);
+    run.done.store(0);
+    run.worker = std::thread([&run, n]() {
+        Timer classifyTimer;
+        const size_t chunk = static_cast<size_t>(2) << 20;
+        for (size_t off = 0; off < n; off += chunk) {
+            const size_t len = std::min(chunk, n - off);
+            int32_t *dbgOut = run.dbg != NULL ? run.dbg->data() + off * A2cGpu::DEBUG_INTS : nullptr;
+            if (run.gpu.classify(run.q.data() + off, run.t.data() + off, run.d.data() + off, len, run.cls.data() + off,
+                                 run.err, dbgOut) == false) {
+                Debug(Debug::WARNING) << "Align2clust GPU pair decisions failed (" << run.err << "): the CPU decides the rest\n";
+                // a chunk the GPU did not finish keeps BANDED where it was not written: the CPU path
+                break;
+            }
+            run.done.store(off + len, std::memory_order_release);
+        }
+        run.done.store(n, std::memory_order_release);
+        size_t c[5] = {0, 0, 0, 0, 0};
+        for (size_t k = 0; k < n; k++) c[run.cls[k]]++;
+        Debug(Debug::INFO) << "Align2clust GPU pair decisions: " << n << " pairs, " << c[A2cGpu::ACCEPT] << " accepted ungapped, "
+                           << c[A2cGpu::REJECT] << " rejected; banded alignment: " << c[A2cGpu::BANDED_ACCEPT] << " accepted, "
+                           << c[A2cGpu::BANDED_REJECT] << " rejected on the GPU, " << c[A2cGpu::BANDED] << " left to the CPU; "
+                           << (run.gpu.deviceBytes() >> 20) << " MB on the device; " << run.prepare
+                           << " s parse + E-value thresholds, " << run.pack << " s pack, " << run.init << " s GPU setup, "
+                           << classifyTimer.getTimediff() << " s classify (beside the loop)\n";
+    });
+    return "";
 }
 #endif
 
@@ -300,6 +590,36 @@ static void pushClusterResult(ClusterResult &&clusterResult) {
         clusterCondition.notify_one();
     }
 }
+
+#ifdef RIBOSEEK
+// a worker's results for a run of consecutive queries, under one lock (per-query locking became the bottleneck once
+// the GPU decides the pairs and a query takes microseconds). Deadlock-free while the batch fits the reorder ring: the
+// results are placed in increasing order, and the one the consumer waits for is never behind one waiting for space.
+static void pushClusterResults(std::vector<ClusterResult> &results) {
+    if (results.empty()) {
+        return;
+    }
+    bool shouldNotifyClusterThread = false;
+    {
+        std::unique_lock<std::mutex> lock(clusterMutex);
+        for (ClusterResult &r : results) {
+            const size_t idx = r.sequenceIdx;
+            reorderSpaceCondition.wait(lock, [&] {
+                return allCalculationsDone || idx < currentProcessPosition + reorderCapacity;
+            });
+            const size_t slot = idx % reorderCapacity;
+            reorderSlots[slot] = std::move(r);
+            reorderFilled[slot] = 1;
+            reorderBufferedCount++;
+            shouldNotifyClusterThread = shouldNotifyClusterThread || (idx == currentProcessPosition);
+        }
+    }
+    results.clear();
+    if (shouldNotifyClusterThread) {
+        clusterCondition.notify_one();
+    }
+}
+#endif
 
 static float parsePrecisionLib(const std::string &scoreFile, double targetSeqid, double targetCov, double targetPrecision) {
     std::stringstream in(scoreFile);
@@ -565,8 +885,67 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                     
     float scorePerColThreshold = parsePrecisionLib(libraryString, par.seqIdThr, par.covThr, 0.99);
     Debug(Debug::INFO) << "Score per column threshold for filtering: " << scorePerColThreshold << "\n";
+#ifdef RIBOSEEK
+    // calibration: RIBOSEEK_A2C_SPC overrides the score-per-column gate; RIBOSEEK_A2C_DUMP=<prefix> writes one line
+    // per pair that passes ungapped or reaches the gate to <prefix>.<1|2 (level)>.<thread>
+    const char *spcEnv = getenv("RIBOSEEK_A2C_SPC");
+    if (spcEnv != NULL) {
+        scorePerColThreshold = strtof(spcEnv, NULL);
+        Debug(Debug::INFO) << "Score per column threshold override: " << scorePerColThreshold << "\n";
+    }
+    // RIBOSEEK_A2C_GATE_EVAL=<E> / RIBOSEEK_A2C_GATE_BITS=<bits>: gate the banded alignment on the ungapped
+    // alignment's E-value (<= E) and / or bit score (>= bits) instead of the score per column, which is calibrated on
+    // proteins and dilutes local nucleotide hits by the full diagonal length
+    const char *gateEvalEnv = getenv("RIBOSEEK_A2C_GATE_EVAL");
+    const char *gateBitsEnv = getenv("RIBOSEEK_A2C_GATE_BITS");
+    const double gateEval = (gateEvalEnv != NULL && *gateEvalEnv != '\0') ? strtod(gateEvalEnv, NULL) : -1.0;
+    const int gateBits = (gateBitsEnv != NULL && *gateBitsEnv != '\0') ? atoi(gateBitsEnv) : -1;
+    // RIBOSEEK_A2C_UNGAPPED_ONLY=1: accept a pair only on its ungapped alignment on the k-mer diagonal; no banded
+    // alignment (level 1) and no Smith-Waterman of the filter-clu members (level 2)
+    const char *ungappedOnlyEnv = getenv("RIBOSEEK_A2C_UNGAPPED_ONLY");
+    const bool ungappedOnly = ungappedOnlyEnv != NULL && *ungappedOnlyEnv != '\0' && *ungappedOnlyEnv != '0';
+    if (ungappedOnly) {
+        Debug(Debug::INFO) << "Ungapped alignment only: no banded or Smith-Waterman alignment\n";
+    }
+    const bool ungappedGate = (gateEval >= 0 || gateBits >= 0);
+    if (ungappedGate) {
+        Debug(Debug::INFO) << "Banded alignment gate: ungapped";
+        if (gateEval >= 0) Debug(Debug::INFO) << " E-value <= " << gateEval;
+        if (gateBits >= 0) Debug(Debug::INFO) << " bit score >= " << gateBits;
+        Debug(Debug::INFO) << " (score per column not used)\n";
+    }
+    const char *dumpEnv = getenv("RIBOSEEK_A2C_DUMP");
+    const std::string dumpPrefix = (dumpEnv != NULL && *dumpEnv != '\0')
+        ? std::string(dumpEnv) + (par.filterCluDBFile.empty() ? ".1" : ".2") : std::string();
+#endif
     
     EvalueComputation evaluer(seqDbr->getAminoAcidDBSize(), subMat);
+#ifdef RIBOSEEK
+    // Nucleotide input (dinucleotides encoded on the fly): every E-value -- ungapped, banded, Smith-Waterman, and so
+    // the -e check and the ungapped gate -- from riboseek's per-query MLP, as rnaalign computes it (same matrix, bit
+    // factor 2 and gap costs; both strands searched; target GC histogram of this db). RIBOSEEK_A2C_KA=1 keeps the
+    // ungapped Karlin-Altschul statistics of the base class.
+    RnaEvalueComputation *rnaEvaluer = NULL;
+    {
+        const char *kaEnv = getenv("RIBOSEEK_A2C_KA");
+        if (onTheFly && !(kaEnv != NULL && kaEnv[0] == '1')) {
+            const double dbRes = (double) seqDbr->getAminoAcidDBSize();
+            rnaEvaluer = new RnaEvalueComputation(seqDbr->getAminoAcidDBSize(), subMat, par.gapOpen.values.aminoacid(),
+                                                  par.gapExtend.values.aminoacid(), true, false);
+            bool precomputed = false;
+            TargetGcStat st = TargetGcStat::forTarget(par.db1, seqDbr, dbRes, precomputed);
+            if (st.empty()) {
+                Debug(Debug::ERROR) << "align2clust: no A/C/G/U residues in " << par.db1 << " for the E-value model\n";
+                EXIT(EXIT_FAILURE);
+            }
+            rnaEvaluer->setTargetGcHistogram(st.deriveHistogram(4, EvalueModel::R0_TARGET_LEN, dbRes));
+            Debug(Debug::INFO) << "E-value: riboseek per-query sequence model, both strands, target GC "
+                               << (precomputed ? "precomputed" : "sampled") << "\n";
+        } else {
+            Debug(Debug::INFO) << "E-value: ungapped Karlin-Altschul\n";
+        }
+    }
+#endif
     int32_t xDrop = (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
     
     ClusterAssignment *assignedCluster = new(std::nothrow) ClusterAssignment[dbSize];
@@ -645,8 +1024,57 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         SORT_PARALLEL(prefRepSizePair, prefRepSizePair + dbSize, PrefInfo::compareBySizeAndId);
     }
 
+#ifdef RIBOSEEK
+    // profiling: phase times (db load = the Align2Clust total minus the phases) and alignment counts
+    Debug(Debug::INFO) << "Align2clust phase set-cover order: " << timer.lap() << "\n";
+#endif
     timer.reset();
 
+#ifdef RIBOSEEK
+    // RIBOSEEK_A2C_GPU=0 turns it off: with a GPU, every first-level pair is decided before the loop (a2cGpuStage);
+    // the loop then skips the rejected pairs, takes the accepted ones and aligns only the banded ones (and checks
+    // filter-clu members) on the CPU. Same decisions as the CPU path.
+    std::unique_ptr<A2cGpuRun> a2cRun;
+    std::vector<int32_t> a2cGpuDbg;
+    const char *gpuCheckDumpEnv = getenv("RIBOSEEK_A2C_GPU_CHECK_DUMP");
+    {
+        const char *gpuEnv = getenv("RIBOSEEK_A2C_GPU");
+        std::string why;
+        if (gpuEnv != NULL && *gpuEnv == '0') why = "RIBOSEEK_A2C_GPU=0";
+        else if (A2cGpu::available() == false) why = "no GPU";
+        else if (onTheFly == false) why = "not a dinucleotide on-the-fly input";
+        else if (mode != Parameters::SET_COVER) why = "greedy clustering";
+        else if (alnWriter != nullptr) why = "alignment output";
+        else if (dumpPrefix.empty() == false) why = "RIBOSEEK_A2C_DUMP";
+        else if (ungappedGate) why = "ungapped E-value / bit gate";
+        else {
+            std::vector<size_t> order(dbSize);
+            for (size_t i = 0; i < dbSize; i++) order[i] = alnDbr.getId(seqDbr->getDbKey(prefRepSizePair[i].id));
+            a2cRun.reset(new A2cGpuRun);
+            a2cRun->dbg = (gpuCheckDumpEnv != NULL && *gpuCheckDumpEnv != '\0') ? &a2cGpuDbg : NULL;
+            why = a2cGpuStage(seqDbr, alnDbr, reversePref, subMat, fastMatrix, evaluer, rnaEvaluer, par,
+                              scorePerColThreshold, ungappedOnly, xDrop, order, *a2cRun);
+        }
+        if (why.empty() == false) {
+            if (a2cRun) a2cRun->join();
+            a2cRun.reset();
+            Debug(Debug::INFO) << "Align2clust GPU pair decisions: off (" << why << ")\n";
+        }
+        timer.reset();
+    }
+    const bool cluFilter = par.filterCluDBFile.empty() == false && par.filterSeqDBFile.empty() == false;
+    // RIBOSEEK_A2C_GPU_CHECK=1: every pair whose banded alignment the GPU decided is aligned on the CPU too (without
+    // the assigned-target shortcuts) and the two verdicts tallied
+    const char *gpuCheckEnv = getenv("RIBOSEEK_A2C_GPU_CHECK");
+    const bool gpuCheck = gpuCheckEnv != NULL && *gpuCheckEnv != '\0' && *gpuCheckEnv != '0' && a2cRun;
+    std::atomic<size_t> chkBoth(0), chkGpuOnly(0), chkCpuOnly(0), chkNeither(0);
+    FILE *gpuCheckDump = (gpuCheck && gpuCheckDumpEnv != NULL && *gpuCheckDumpEnv != '\0') ? fopen(gpuCheckDumpEnv, "w") : NULL;
+    std::mutex gpuCheckDumpMutex;
+    std::atomic<size_t> a2cPairs(0), a2cBanded(0), a2cElemUng(0), a2cElemSW(0);
+#define A2C_COUNT(c) (++(c))
+#else
+#define A2C_COUNT(c)
+#endif
     size_t endRange = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     Debug::Progress progress(endRange);
@@ -659,7 +1087,21 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 #ifdef OPENMP
         threadIdx = (unsigned int) omp_get_thread_num();
 #endif
-        Matcher matcher(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, subMat, &evaluer, 
+#ifdef RIBOSEEK
+        // per-thread copy carrying the current query's MLP features (no-op hook when rnaEvaluer is NULL)
+        EvalueComputation threadEvaluer(evaluer);
+        A2cRnaEvalue rnaCtx;
+        rnaCtx.rna = rnaEvaluer; rnaCtx.gc = 0.5; rnaCtx.len = 1; rnaCtx.het = 0;
+        std::vector<char> isGcBuf;
+        if (rnaEvaluer != NULL) {
+            threadEvaluer.setEvalueHook(a2cRnaEvalue, &rnaCtx);
+        }
+#define A2C_EVALUER (&threadEvaluer)
+        size_t cntPairs = 0, cntBanded = 0, cntElemUng = 0, cntElemSW = 0;
+#else
+#define A2C_EVALUER (&evaluer)
+#endif
+        Matcher matcher(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, subMat, A2C_EVALUER, 
                        par.compBiasCorrection, par.compBiasCorrectionScale, 
                        par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 
                        0.0, par.zdrop);
@@ -667,7 +1109,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         Sequence target(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, subMat, 0, false, par.compBiasCorrection);
         Sequence element(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, subMat, 0, false, par.compBiasCorrection);
         BlockAligner blockAligner(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, subMat, &fastMatrix, 
-                                 &evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, 
+                                 A2C_EVALUER, par.compBiasCorrection, par.compBiasCorrectionScale, 
                                  -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid());
         std::vector<std::pair<DBKeyType, unsigned short>> targetsWithDiagonal;
         targetsWithDiagonal.reserve(1000);
@@ -684,9 +1126,46 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         if (includeAlignFiles) {
             alnLineBuffer.resize(1024 + 32768 * 4);
         }
+#ifdef RIBOSEEK
+        // outcome: U ungapped pass, g below the gate, x no ungapped hit, n no 3-match anchor, f banded failed,
+        // P / R gapped passes / fails the criteria
+        FILE *dumpFile = NULL;
+        std::string dumpBuf;
+        if (dumpPrefix.empty() == false) {
+            const std::string dumpName = dumpPrefix + "." + SSTR(threadIdx);
+            dumpFile = fopen(dumpName.c_str(), "w");
+            if (dumpFile == NULL) {
+                Debug(Debug::ERROR) << "Can not open " << dumpName << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+        }
+        auto dumpPair = [&](char outcome, const BlockAligner::UngappedAln_res &u, size_t qL, size_t tL,
+                            double gEval, float gId, float gQcov, float gTcov) {
+            char line[256];
+            int n = snprintf(line, sizeof(line), "%c\t%zu\t%zu\t%d\t%d\t%d\t%.3g\t%.3f\t%.3f\t%.3g\t%.3f\t%.3f\t%.3f\n",
+                             outcome, qL, tL, u.score, u.diagonalLen, u.alnLen, u.eval, u.qcov, u.tcov,
+                             gEval, gId, gQcov, gTcov);
+            dumpBuf.append(line, n);
+            if (dumpBuf.size() > (1 << 20)) {
+                fwrite(dumpBuf.data(), 1, dumpBuf.size(), dumpFile);
+                dumpBuf.clear();
+            }
+        };
+#endif
 
+#ifdef RIBOSEEK
+        // runs of consecutive queries per worker, their results handed over together (pushClusterResults)
+        std::vector<ClusterResult> pendingResults;
+        const size_t pushBatch = (reorderCapacity >= static_cast<size_t>(64) * 1024) ? 64 : 1;
+#define A2C_PUSH(r) pendingResults.push_back(r)
+#pragma omp for schedule(dynamic, 1) nowait
+        for (size_t c = 0; c < (endRange + pushBatch - 1) / pushBatch; c++) {
+        for (size_t i = c * pushBatch; i < std::min(endRange, (c + 1) * pushBatch); i++) {
+#else
+#define A2C_PUSH(r) pushClusterResult(r)
 #pragma omp for schedule(dynamic, 1) nowait
         for (size_t i = 0; i < endRange; i++) {
+#endif
             progress.updateProgress();
             ClusterResult clusterResult;
             clusterResult.sequenceIdx = i;
@@ -717,24 +1196,42 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             // is already set (precomputed for set-cover), so the currentPrefSize gate stays
             // correct.
             if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
-                pushClusterResult(std::move(clusterResult));
+                A2C_PUSH(std::move(clusterResult));
                 continue;
             }
 
             const size_t alignmentId = alnDbr.getId(queryKey);
             char *alignmentData = alnDbr.getData(alignmentId, threadIdx);
+#ifdef RIBOSEEK
+            // this query's GPU decisions, one per prefilter line (set-cover keeps every line), once classified
+            const uint8_t *gpuCls = NULL;
+            if (a2cRun) {
+                a2cRun->wait(i);
+                gpuCls = a2cRun->cls.data() + a2cRun->start[i];
+            }
+#endif
             size_t queryId = representativeId;
             char *querySequence = seqDbr->getData(queryId, threadIdx);
             size_t queryLength = seqDbr->getSeqLen(queryId);
 #ifdef RIBOSEEK
             if (onTheFly) {
+                if (rnaEvaluer != NULL) {
+                    a2cQueryFeatures(rnaCtx, querySequence, queryLength, isGcBuf);
+                }
                 encodeDinuc(querySequence, queryLength, encQuery);
                 querySequence = &encQuery[0];
             }
 #endif
             query.mapSequence(queryId, queryKey, querySequence, queryLength);
+#ifdef RIBOSEEK
+            // the aligners are set up for a query only once one of its targets needs them: after a filtered prefilter
+            // most queries have no target besides themselves, and the per-query setup (query profiles with their
+            // composition-bias correction) took ~40% of the alignment loop when done for every query
+            bool blockReady = false, matcherReady = false;
+#else
             blockAligner.initQuery(&query);
             matcher.initQuery(&query);
+#endif
 
             size_t prefSize = 0;
             while (*alignmentData != '\0') {
@@ -793,6 +1290,88 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) {
                     continue;
                 }
+#ifdef RIBOSEEK
+                if (gpuCls != NULL) {
+                    const uint8_t decision = gpuCls[targetIdx];
+                    if (gpuCheck && (decision == A2cGpu::BANDED_ACCEPT || decision == A2cGpu::BANDED_REJECT)) {
+                        // the CPU's verdict on the same pair: ungapped alignment, 3-match seed, banded alignment
+                        char *tSeq = seqDbr->getData(targetId, threadIdx);
+                        size_t tLen = seqDbr->getSeqLen(targetId);
+                        if (targetsReverse[targetIdx] != 0) {
+                            reverseComplementRaw(tSeq, tLen, rcTarget);
+                            tSeq = &rcTarget[0];
+                        }
+                        encodeDinuc(tSeq, tLen, encTarget);
+                        tSeq = &encTarget[0];
+                        target.mapSequence(targetId, targetKey, tSeq, tLen);
+                        if (blockReady == false) {
+                            blockAligner.initQuery(&query);
+                            blockReady = true;
+                        }
+                        const BlockAligner::UngappedAln_res u = blockAligner.ungappedAlign(&target, diagonal);
+                        bool cpuAccept = false;
+                        for (int b = 0; b <= u.alnLen - 3; ++b) {
+                            const int qp = u.qStart + b, tp = u.tStart + b;
+                            if (querySequence[qp] == tSeq[tp] && querySequence[qp + 1] == tSeq[tp + 1] && querySequence[qp + 2] == tSeq[tp + 2]) {
+                                std::string bt;
+                                s_align g = blockAligner.bandedalign(&target, qp + 1, tp + 1, bt, xDrop, par.covThr, par.covMode);
+                                if (g.evalue >= 0 && bt.empty() == false) {
+                                    const unsigned int ids = Matcher::countNucIdentities(query.numSequence, target.numSequence,
+                                        g.qStartPos1, g.dbStartPos1, bt, subMat->num2firstnuc, subMat->firstnucAny);
+                                    Matcher::result_t r(targetKey, g.score1, g.qCov, g.tCov,
+                                        Util::computeSeqId(par.seqIdMode, ids, query.L, tLen, bt.size()), g.evalue, bt.size(),
+                                        g.qStartPos1, g.qEndPos1, query.L, g.dbStartPos1, g.dbEndPos1, tLen, bt);
+                                    cpuAccept = Alignment::checkCriteria(r, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr);
+                                }
+                                break;
+                            }
+                        }
+                        const bool gpuAccept = decision == A2cGpu::BANDED_ACCEPT;
+                        (gpuAccept ? (cpuAccept ? chkBoth : chkGpuOnly) : (cpuAccept ? chkCpuOnly : chkNeither))++;
+                        if (gpuAccept != cpuAccept && gpuCheckDump != NULL) {
+                            // the CPU alignment of a disagreement: its path's largest distance from the seed diagonal
+                            std::string bt;
+                            int qp = -1, tp = -1;
+                            for (int b = 0; b <= u.alnLen - 3; ++b) {
+                                if (querySequence[u.qStart + b] == tSeq[u.tStart + b] && querySequence[u.qStart + b + 1] == tSeq[u.tStart + b + 1] &&
+                                    querySequence[u.qStart + b + 2] == tSeq[u.tStart + b + 2]) { qp = u.qStart + b + 1; tp = u.tStart + b + 1; break; }
+                            }
+                            s_align g = blockAligner.bandedalign(&target, qp, tp, bt, xDrop, par.covThr, par.covMode);
+                            int off = 0, maxOff = 0, minOff = 0, nI = 0, nD = 0;
+                            for (char op : bt) {
+                                if (op == 'I') { off--; nI++; } else if (op == 'D') { off++; nD++; }
+                                maxOff = std::max(maxOff, off); minOff = std::min(minOff, off);
+                            }
+                            // the CPU's forward and backward extensions separately, beside the GPU's
+                            std::string btF, btB;
+                            s_align gf = blockAligner.bandedalignForward(&target, qp, tp, btF, xDrop);
+                            s_align gb = (qp > 0 && tp > 0) ? blockAligner.bandedalignBackward(&target, qp, tp, btB, xDrop) : s_align();
+                            const int32_t *gd = a2cGpuDbg.empty() ? NULL : a2cGpuDbg.data() + (a2cRun->start[i] + targetIdx) * A2cGpu::DEBUG_INTS;
+                            char line[768];
+                            int len = snprintf(line, sizeof line, "%c\t%zu\t%zu\t%d\t%d\t%d\t%d\t%d\t%d\t%zu\t%d\t%d\t%d\t%d\t%.3g\t%.3f\t%.3f"
+                                               "\tCPU fw %d %d %d bw %d %d %d\tGPU seed %d %d fw %d %d %d bw %d %d %d raw %d len %d ids %d\t%u\t%u\n",
+                                               gpuAccept ? 'G' : 'C', (size_t) query.L, tLen, qp, tp, g.qStartPos1, g.qEndPos1,
+                                               g.dbStartPos1, g.dbEndPos1, bt.size(), nI, nD, minOff, maxOff, g.evalue, g.qCov, g.tCov,
+                                               (int) gf.score1, gf.qEndPos1 - qp + 1, gf.dbEndPos1 - tp + 1,
+                                               (int) gb.score1, (qp + 1) - gb.qStartPos1, (tp + 1) - gb.dbStartPos1,
+                                               gd ? gd[0] : -1, gd ? gd[1] : -1, gd ? gd[2] : 0, gd ? gd[3] : 0, gd ? gd[4] : 0,
+                                               gd ? gd[5] : 0, gd ? gd[6] : 0, gd ? gd[7] : 0, gd ? gd[8] : 0, gd ? gd[9] : 0, gd ? gd[10] : 0,
+                                               (unsigned) queryKey, (unsigned) targetKey);
+                            std::lock_guard<std::mutex> lock(gpuCheckDumpMutex);
+                            fwrite(line, 1, len, gpuCheckDump);
+                        }
+                    }
+                    if (decision == A2cGpu::REJECT || decision == A2cGpu::BANDED_REJECT) {
+                        continue;
+                    }
+                    if ((decision == A2cGpu::ACCEPT || decision == A2cGpu::BANDED_ACCEPT) && cluFilter == false) {
+                        A2C_COUNT(cntPairs);
+                        clusterResult.memberIds.push_back(targetId | (targetsReverse[targetIdx] ? MEMBER_REV : 0));
+                        continue;
+                    }
+                    // BANDED (left to the CPU), or accepted with filter-clu members to check: the CPU path below
+                }
+#endif
 
                 char *targetSequence = seqDbr->getData(targetId, threadIdx);
                 size_t targetLength = seqDbr->getSeqLen(targetId);
@@ -813,7 +1392,14 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (Util::canBeCovered(par.covThr, par.covMode, query.L, target.L) == false) {
                     continue;
                 }
+#ifdef RIBOSEEK
+                if (blockReady == false) {
+                    blockAligner.initQuery(&query);
+                    blockReady = true;
+                }
+#endif
 
+                A2C_COUNT(cntPairs);
                 BlockAligner::UngappedAln_res ungappedAlignment = blockAligner.ungappedAlign(&target, diagonal); 
                 
                 bool hasEvalue = (ungappedAlignment.eval <= par.evalThr);
@@ -845,6 +1431,12 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
                 if (hasAlnLen && hasCoverage && hasSeqId && hasEvalue) {
                     if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) continue;
+#ifdef RIBOSEEK
+                    if (dumpFile != NULL) {
+                        dumpPair('U', ungappedAlignment, query.L, target.L, ungappedAlignment.eval, seqId,
+                                 ungappedAlignment.qcov, ungappedAlignment.tcov);
+                    }
+#endif
                     if (par.filterCluDBFile.empty()== false && par.filterSeqDBFile.empty()== false){
                         // check all the member from filtering file
                         const size_t cluId = cluDbr->getId(targetKey);
@@ -887,6 +1479,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                     allpass = false;
                                     break;
                                 }
+                                A2C_COUNT(cntElemUng);
                                 BlockAligner::UngappedAln_res elementUngappedAlignment = blockAligner.ungappedAlign(&element, elementDiagonal);
                                 
                                 // 2. check the criteria
@@ -913,7 +1506,20 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                 bool elementHasSeqId = elementSeqId >= (par.seqIdThr - std::numeric_limits<float>::epsilon());
                                 
                                 if (!(elementHasAlnLen && elementHasCoverage && elementHasSeqId && elementHasEvalue)) {
+#ifdef RIBOSEEK
+                                    if (ungappedOnly) {
+                                        allpass = false;
+                                        break;
+                                    }
+#endif
                                     // 3. gapped alignment
+                                    A2C_COUNT(cntElemSW);
+#ifdef RIBOSEEK
+                                    if (matcherReady == false) {
+                                        matcher.initQuery(&query);
+                                        matcherReady = true;
+                                    }
+#endif
                                     Matcher::result_t res_element = matcher.getSWResult(&element, static_cast<int>(elementDiagonal), false, par.covMode, par.covThr, par.evalThr,
                                                                         swMode, par.seqIdMode, false);
                                     if (Alignment::checkCriteria(res_element, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr) == false) {
@@ -959,7 +1565,17 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 }
 
                 float currentScorePerCol = static_cast<float>(ungappedAlignment.score) / static_cast<float>(ungappedAlignment.diagonalLen);
+#ifdef RIBOSEEK
+                const bool belowGate = ungappedOnly || (ungappedGate
+                    ? ((gateEval >= 0 && ungappedAlignment.eval > gateEval) || (gateBits >= 0 && ungappedAlignment.bitScore < gateBits))
+                    : (currentScorePerCol < scorePerColThreshold));
+                if (belowGate) {
+#else
                 if (currentScorePerCol < scorePerColThreshold) {
+#endif
+#ifdef RIBOSEEK
+                    if (dumpFile != NULL) dumpPair('g', ungappedAlignment, query.L, target.L, -1, 0, 0, 0);
+#endif
                     continue;
                 }
                 
@@ -970,6 +1586,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 int newTargetStartPos = targetStartPos;
                 
                 if (queryStartPos == -1 || targetStartPos == -1 || alignmentLength < 3) {
+#ifdef RIBOSEEK
+                    if (dumpFile != NULL) dumpPair('x', ungappedAlignment, query.L, target.L, -1, 0, 0, 0);
+#endif
                     continue;
                 }
 
@@ -993,11 +1612,15 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (foundConsecutiveMatchSeed) {
                     std::string gappedBacktrace;
 
+                    A2C_COUNT(cntBanded);
                     s_align gappedAlignment = blockAligner.bandedalign(&target, newQueryStartPos, newTargetStartPos,
                                                                        gappedBacktrace, xDrop, par.covThr, par.covMode);
                     // bandedalign reports failure as evalue < 0 with an empty backtrace, and the
                     // default seq-id mode divides by the alignment length
                     if (gappedAlignment.evalue < 0 || gappedBacktrace.empty()) {
+#ifdef RIBOSEEK
+                        if (dumpFile != NULL) dumpPair('f', ungappedAlignment, query.L, target.L, -1, 0, 0, 0);
+#endif
                         continue;
                     }
                     unsigned int gappedAlnLength = gappedBacktrace.size();
@@ -1020,6 +1643,14 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                         gappedAlignment.qStartPos1, gappedAlignment.qEndPos1, query.L, 
                         gappedAlignment.dbStartPos1, gappedAlignment.dbEndPos1, targetLength, gappedBacktrace
                     );
+#ifdef RIBOSEEK
+                    if (dumpFile != NULL) {
+                        const bool gappedPass = Alignment::checkCriteria(result, isIdentity, par.evalThr, par.seqIdThr,
+                                                                         par.alnLenThr, par.covMode, par.covThr);
+                        dumpPair(gappedPass ? 'P' : 'R', ungappedAlignment, query.L, target.L, result.eval,
+                                 result.seqId, result.qcov, result.dbcov);
+                    }
+#endif
                     if (Alignment::checkCriteria(result, isIdentity, par.evalThr, par.seqIdThr, 
                                                 par.alnLenThr, par.covMode, par.covThr)) {
                         if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) continue;
@@ -1064,6 +1695,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                         allpass = false;
                                         break;
                                     }
+                                    A2C_COUNT(cntElemUng);
                                     BlockAligner::UngappedAln_res elementUngappedAlignment = blockAligner.ungappedAlign(&element, elementDiagonal);
                                     
                                     // 2. check the criteria
@@ -1090,7 +1722,20 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                     bool elementHasSeqId = elementSeqId >= (par.seqIdThr - std::numeric_limits<float>::epsilon());
                                     
                                     if (!(elementHasAlnLen && elementHasCoverage && elementHasSeqId && elementHasEvalue)) {
+#ifdef RIBOSEEK
+                                        if (ungappedOnly) {
+                                            allpass = false;
+                                            break;
+                                        }
+#endif
                                         // 3. gapped alignment
+                                        A2C_COUNT(cntElemSW);
+#ifdef RIBOSEEK
+                                        if (matcherReady == false) {
+                                            matcher.initQuery(&query);
+                                            matcherReady = true;
+                                        }
+#endif
                                         Matcher::result_t res_element = matcher.getSWResult(&element, static_cast<int>(elementDiagonal), false, par.covMode, par.covThr, par.evalThr,
                                                                             swMode, par.seqIdMode, false);
                                         if (Alignment::checkCriteria(res_element, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr) == false) {
@@ -1129,14 +1774,66 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 #endif
                     }
                 }
+#ifdef RIBOSEEK
+                else if (dumpFile != NULL) {
+                    dumpPair('n', ungappedAlignment, query.L, target.L, -1, 0, 0, 0);
+                }
+#endif
             }
 
             if (includeAlignFiles) {
                 alnWriter->writeData(alnResultBuffer.c_str(), alnResultBuffer.length(), queryKey, threadIdx);
             }
-            pushClusterResult(std::move(clusterResult));
+            A2C_PUSH(std::move(clusterResult));
         }
+#ifdef RIBOSEEK
+        pushClusterResults(pendingResults);
+        }
+#endif
+#undef A2C_PUSH
+#ifdef RIBOSEEK
+        if (dumpFile != NULL) {
+            fwrite(dumpBuf.data(), 1, dumpBuf.size(), dumpFile);
+            fclose(dumpFile);
+        }
+#endif
+#ifdef RIBOSEEK
+        a2cPairs += cntPairs; a2cBanded += cntBanded; a2cElemUng += cntElemUng; a2cElemSW += cntElemSW;
+#endif
     }
+#ifdef RIBOSEEK
+    if (a2cRun) {
+        a2cRun->join();
+        // RIBOSEEK_A2C_DECISIONS=<file>: every pair's GPU decision as uint64 query key, uint64 target key (| 1 << 63:
+        // reverse), uint64 decision (A2cGpu codes)
+        const char *decEnv = getenv("RIBOSEEK_A2C_DECISIONS");
+        if (decEnv != NULL && *decEnv != '\0') {
+            FILE *f = fopen(decEnv, "wb");
+            std::vector<uint64_t> recs;
+            for (size_t k = 0; f != NULL && k < a2cRun->cls.size(); k++) {
+                const uint32_t ti = a2cRun->t[k] & ~A2cGpu::REVERSE;
+                if (a2cRun->q[k] == ti) continue;
+                recs.push_back(seqDbr->getDbKey(a2cRun->q[k]));
+                recs.push_back(static_cast<uint64_t>(seqDbr->getDbKey(ti)) | ((a2cRun->t[k] & A2cGpu::REVERSE) ? (uint64_t(1) << 63) : 0));
+                recs.push_back(a2cRun->cls[k]);
+            }
+            if (f != NULL) {
+                fwrite(recs.data(), sizeof(uint64_t), recs.size(), f);
+                fclose(f);
+            }
+        }
+        a2cRun.reset();
+    }
+    if (gpuCheckDump != NULL) fclose(gpuCheckDump);
+    if (gpuCheck) {
+        Debug(Debug::INFO) << "Align2clust GPU vs CPU banded verdicts: both accept " << chkBoth.load() << ", both reject "
+                           << chkNeither.load() << ", GPU only accepts " << chkGpuOnly.load() << ", CPU only accepts "
+                           << chkCpuOnly.load() << "\n";
+    }
+    Debug(Debug::INFO) << "Align2clust phase alignment loop: " << timer.lap() << "; pairs " << a2cPairs.load()
+                       << ", banded " << a2cBanded.load() << ", member ungapped " << a2cElemUng.load()
+                       << ", member Smith-Waterman " << a2cElemSW.load() << "\n";
+#endif
 
     {
         std::lock_guard<std::mutex> lock(clusterMutex);
@@ -1149,6 +1846,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         clusterThread.join(); 
     }
 
+#ifdef RIBOSEEK
+    Debug(Debug::INFO) << "Align2clust phase cluster-thread drain: " << timer.lap() << "\n";
+#endif
     for (size_t i = 0; i < dbSize; ++i) {
         if (loadAssignedCluster(assignedCluster, i) == DB_LOCAL_ID_INVALID) {
             storeAssignedCluster(assignedCluster, i, i);
@@ -1189,10 +1889,15 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     Debug(Debug::INFO) << "Number of clusters: " << clusterCount << "\n";
     
     writeClustering(&resultWriter, assignment, dbSize);
+#ifdef RIBOSEEK
+    Debug(Debug::INFO) << "Align2clust phase assignment + write: " << timer.lap() << "\n";
+#endif
     
     delete[] assignedCluster;
     delete[] assignment;
 #ifdef RIBOSEEK
+    delete rnaEvaluer;
+#undef A2C_EVALUER
     delete[] assignedReverse;
     assignedReverse = nullptr;
 #endif
