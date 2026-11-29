@@ -29,8 +29,8 @@ BaseMatrix::BaseMatrix(){
     num2firstnuc = NULL;
     firstnucAny = 0;
 #else
-    aa2num = new unsigned char[UCHAR_MAX];
-    for (int i = 0; i < UCHAR_MAX; ++i) {
+    aa2num = new unsigned char[static_cast<size_t>(UCHAR_MAX) + 1];
+    for (size_t i = 0; i <= UCHAR_MAX; ++i) {
         aa2num[i] = UCHAR_MAX;
     }
 #endif

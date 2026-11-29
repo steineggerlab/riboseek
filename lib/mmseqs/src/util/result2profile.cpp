@@ -10,6 +10,7 @@
 #include "IndexReader.h"
 #include "Masker.h"
 #include "Sequence.h"
+#include "WindowRealigner.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -42,8 +43,8 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     }
     std::sort(qid_vec.begin(), qid_vec.end());
 
-    DBReader<unsigned int> resultReader(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<unsigned int>::USE_DATA | DBReader<unsigned int>::USE_INDEX);
-    resultReader.open(DBReader<unsigned int>::LINEAR_ACCCESS);
+    DBReader<DBKeyType> resultReader(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_INDEX);
+    resultReader.open(DBReader<DBKeyType>::LINEAR_ACCCESS);
     size_t dbFrom = 0;
     size_t dbSize = 0;
 #ifdef HAVE_MPI
@@ -60,14 +61,14 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     localThreads = std::max(std::min((size_t)par.threads, resultReader.getSize()), (size_t)1);
 #endif
 
-    DBReader<unsigned int> *tDbr = NULL;
+    DBReader<DBKeyType> *tDbr = NULL;
     IndexReader *tDbrIdx = NULL;
     bool templateDBIsIndex = false;
     bool needSrcIndex = false;
     int targetSeqType = -1;
     int targetDbtype = FileUtil::parseDbType(par.db2.c_str());
     if (Parameters::isEqualDbtype(targetDbtype, Parameters::DBTYPE_INDEX_DB)) {
-        uint16_t extended = DBReader<unsigned int>::getExtendedDbtype(FileUtil::parseDbType(par.db3.c_str()));
+        uint16_t extended = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db3.c_str()));
         needSrcIndex = extended & Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC;
         bool touch = (par.preloadMode != Parameters::PRELOAD_MODE_MMAP);
         tDbrIdx = new IndexReader(par.db2, par.threads,
@@ -79,16 +80,16 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     }
 
     if (templateDBIsIndex == false) {
-        tDbr = new DBReader<unsigned int>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
-        tDbr->open(DBReader<unsigned int>::NOSORT);
+        tDbr = new DBReader<DBKeyType>(par.db2.c_str(), par.db2Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+        tDbr->open(DBReader<DBKeyType>::NOSORT);
         targetSeqType = tDbr->getDbtype();
     }
 
-    DBReader<unsigned int> *qDbr = NULL;
+    DBReader<DBKeyType> *qDbr = NULL;
     const bool sameDatabase = (par.db1.compare(par.db2) == 0) ? true : false;
     if (!sameDatabase) {
-        qDbr = new DBReader<unsigned int>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
-        qDbr->open(DBReader<unsigned int>::NOSORT);
+        qDbr = new DBReader<DBKeyType>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+        qDbr->open(DBReader<DBKeyType>::NOSORT);
         if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
             qDbr->readMmapedDataInMemory();
         }
@@ -96,6 +97,8 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
         qDbr = tDbr;
     }
     const unsigned int maxSequenceLength = std::max(tDbr->getMaxSeqLen(), qDbr->getMaxSeqLen());
+    const unsigned int msaLength = std::max(qDbr->getMaxSeqLen(), 2u);
+    const bool targetIsProfile = Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_HMM_PROFILE);
 
     // qDbr->readMmapedDataInMemory();
     // make sure to touch target after query, so if there is not enough memory for the query, at least the targets
@@ -112,10 +115,10 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
     } else if (returnAlnRes) {
         type = Parameters::DBTYPE_ALIGNMENT_RES;
         if (needSrcIndex) {
-            type = DBReader<unsigned int>::setExtendedDbtype(type, Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC);
+            type = DBReader<DBKeyType>::setExtendedDbtype(type, Parameters::DBTYPE_EXTENDED_INDEX_NEED_SRC);
         }
     } else if (par.pcmode == Parameters::PCMODE_CONTEXT_SPECIFIC) {
-        type = DBReader<unsigned int>::setExtendedDbtype(type, Parameters::DBTYPE_EXTENDED_CONTEXT_PSEUDO_COUNTS);
+        type = DBReader<DBKeyType>::setExtendedDbtype(type, Parameters::DBTYPE_EXTENDED_CONTEXT_PSEUDO_COUNTS);
     }
     DBWriter resultWriter(tmpOutput.first.c_str(), tmpOutput.second.c_str(), localThreads, par.compressed, type);
     resultWriter.open();
@@ -154,26 +157,26 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
         thread_idx = (unsigned int) omp_get_thread_num();
 #endif
 
-        Matcher matcher(qDbr->getDbtype(), maxSequenceLength, &subMat, &evalueComputation,
-                        par.compBiasCorrection, par.compBiasCorrectionScale,
-                        par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop);
+        // only needed to realign hits without a backtrace, so only built then
+        WindowRealigner *realigner = NULL;
         Masker masker(subMat);
-        MultipleAlignment aligner(maxSequenceLength, &subMat);
+        MultipleAlignment aligner(msaLength, &subMat);
         PSSMCalculator calculator(
-            &subMat, maxSequenceLength, maxSetSize, par.pcmode, par.pca, par.pcb
+            &subMat, msaLength, maxSetSize, par.pcmode, par.pca, par.pcb
 #ifdef GAP_POS_SCORING
             , par.gapOpen.values.aminoacid()
             , par.gapPseudoCount
 #endif
         );
-        MsaFilter filter(maxSequenceLength, maxSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
-        Sequence centerSequence(maxSequenceLength, qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
-        Sequence edgeSequence(maxSequenceLength, targetSeqType, &subMat, 0, false, false);
+        MsaFilter filter(msaLength, maxSetSize, &subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid());
+        Sequence centerSequence(msaLength, qDbr->getDbtype(), &subMat, 0, false, par.compBiasCorrection);
+        Sequence edgeSequence(targetIsProfile ? maxSequenceLength : msaLength,
+                              targetSeqType, &subMat, 0, false, false);
 
         char dbKey[255];
         const char *entry[255];
         char buffer[1024 + 32768*4];
-        float * pNullBuffer = new float[maxSequenceLength + 1];
+        float * pNullBuffer = new float[msaLength + 1];
 
         std::vector<Matcher::result_t> alnResults;
         alnResults.reserve(300);
@@ -181,16 +184,20 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
         std::vector<std::vector<unsigned char>> seqSet;
         seqSet.reserve(300);
 
+        // where each kept window starts in its target
+        std::vector<int> seqOffsets;
+        seqOffsets.reserve(300);
+
         std::string result;
-        result.reserve((maxSequenceLength + 1) * Sequence::PROFILE_READIN_SIZE);
+        result.reserve((msaLength + 1) * Sequence::PROFILE_READIN_SIZE);
 
 #pragma omp for schedule(dynamic, 10)
         for (size_t id = dbFrom; id < (dbFrom + dbSize); id++) {
             progress.updateProgress();
 
-            unsigned int queryKey = resultReader.getDbKey(id);
+            DBKeyType queryKey = resultReader.getDbKey(id);
             size_t queryId = qDbr->getId(queryKey);
-            if (queryId == UINT_MAX) {
+            if (queryId == DB_ENTRY_NOT_FOUND) {
                 Debug(Debug::WARNING) << "Invalid query sequence " << queryKey << "\n";
                 continue;
             }
@@ -200,7 +207,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
             char *data = resultReader.getData(id, thread_idx);
             while (*data != '\0') {
                 Util::parseKey(data, dbKey);
-                const unsigned int key = (unsigned int) strtoul(dbKey, NULL, 10);
+                const DBKeyType key = Util::fast_atoi<DBKeyType>(dbKey);
                 // in the same database case, we have the query repeated
                 if (key == queryKey && sameDatabase == true) {
                     if(returnAlnRes && par.includeIdentity){
@@ -221,29 +228,56 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 
                 if (returnAlnRes == true || evalue < par.evalProfile) {
                     const size_t edgeId = tDbr->getId(key);
-                    if (edgeId == UINT_MAX) {
+                    if (edgeId == DB_ENTRY_NOT_FOUND) {
                         Debug(Debug::ERROR) << "Sequence " << key << " does not exist in target sequence database\n";
                         EXIT(EXIT_FAILURE);
                     }
 
-                    // Parse alignment first to determine strand (reverse if qStartPos > qEndPos)
-                    bool isReverse = false;
-                    if (columns > Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
-                        alnResults.emplace_back(Matcher::parseAlignmentRecord(data));
-                        isReverse = hasReverseMap && (alnResults.back().qStartPos > alnResults.back().qEndPos);
+                    // A record has the hit's positions in its first ALN_RES_WITHOUT_BT_COL_CNT columns and
+                    // the backtrace after them. The positions give the strand (reverse if qStartPos > qEndPos)
+                    // and the target window, also for a hit that has to be realigned.
+                    const bool hasPositions = columns >= Matcher::ALN_RES_WITHOUT_BT_COL_CNT;
+                    const bool hasBacktrace = columns > Matcher::ALN_RES_WITHOUT_BT_COL_CNT;
+                    Matcher::result_t record;
+                    bool reverseHit = false;
+                    if (hasPositions) {
+                        record = Matcher::parseAlignmentRecord(data);
+                        reverseHit = record.qStartPos > record.qEndPos;
                     }
+                    const bool isReverse = hasReverseMap && reverseHit;
 
+                    const unsigned int tLen = tDbr->getSeqLen(edgeId);
+                    int lo = 0, hi = static_cast<int>(tLen) - 1;
+                    if (hasPositions && targetIsProfile == false) {
+                        if (record.dbStartPos >= 0 && record.dbEndPos >= 0) {
+                            lo = std::min(record.dbStartPos, record.dbEndPos);
+                            hi = std::min(std::max(record.dbStartPos, record.dbEndPos), hi);
+                        } else {
+                            hi = -1;
+                        }
+                    }
+                    if (hasPositions && hi < lo) {
+                        // no alignment (dbStartPos -1): computeMSA fills the row with gaps
+                        alnResults.emplace_back(record);
+                        seqSet.emplace_back();
+                        seqOffsets.emplace_back(0);
+                        data = Util::skipLine(data);
+                        continue;
+                    }
+                    const unsigned int ctxStart = (lo > 0) ? lo - 1 : 0;
+                    const unsigned int ctxLen = std::min(tLen, static_cast<unsigned int>(hi) + 2) - ctxStart;
+                    const char *window = tDbr->getDataRange(edgeId, thread_idx, ctxStart, ctxLen);
                     if (isReverse) {
-                        edgeSequence.mapSequenceReverse(edgeId, key, tDbr->getData(edgeId, thread_idx), tDbr->getSeqLen(edgeId));
+                        edgeSequence.mapSequenceReverse(edgeId, key, window, ctxLen);
                     } else {
-                        edgeSequence.mapSequence(edgeId, key, tDbr->getData(edgeId, thread_idx), tDbr->getSeqLen(edgeId));
+                        edgeSequence.mapSequence(edgeId, key, window, ctxLen);
                     }
                     #ifdef RIBOSEEK
                     // Remap sequence if the database is from GPU
                     if (DBReader<unsigned int>::getExtendedDbtype(tDbr->getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU) {
-                        char *dbSeqData = tDbr->getDataUncompressed(edgeId);
+                        char *dbSeqData = tDbr->getDataUncompressed(edgeId) + ctxStart;
                         memcpy(edgeSequence.numSequence, dbSeqData, edgeSequence.L);
-                        if (alnResults.back().qStartPos > alnResults.back().qEndPos) {
+                        if (reverseHit) {
                             unsigned char *numSequence = edgeSequence.numSequence;
                             unsigned int i = edgeSequence.L - 1;
                             for (; i >= 4; i -= 4) {
@@ -293,15 +327,28 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                         }
                     }
                     #endif
-                    seqSet.emplace_back(std::vector<unsigned char>(edgeSequence.numSequence, edgeSequence.numSequence + edgeSequence.L));
-
-                    if (columns <= Matcher::ALN_RES_WITHOUT_BT_COL_CNT) {
-                        // Recompute if not all the backtraces are present
+                    // keep the window and shift the hit onto it until the MSA is built
+                    const unsigned char *win = edgeSequence.numSequence + (lo - ctxStart);
+                    const unsigned int winLen = hi - lo + 1;
+                    seqSet.emplace_back(std::vector<unsigned char>(win, win + winLen));
+                    seqOffsets.emplace_back(lo);
+                    if (hasBacktrace) {
+                        record.dbStartPos -= lo;
+                        record.dbEndPos -= lo;
+                        alnResults.emplace_back(record);
+                    } else {
+                        // Recompute if not all the backtraces are present: inside the window, on the
+                        // record's strand (a profile target is mapped forward only)
+                        if (realigner == NULL) {
+                            realigner = new WindowRealigner(qDbr->getDbtype(), &subMat, &evalueComputation,
+                                                            par.compBiasCorrection, par.compBiasCorrectionScale,
+                                                            par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), par.zdrop);
+                        }
                         if (isQueryInit == false) {
-                            matcher.initQuery(&centerSequence);
+                            realigner->newQuery(&centerSequence, queryId, queryKey, qDbr->getData(queryId, thread_idx), qDbr->getSeqLen(queryId));
                             isQueryInit = true;
                         }
-                        alnResults.emplace_back(matcher.getSWResult(&edgeSequence, INT_MAX, false, 0, 0.0, FLT_MAX, Matcher::SCORE_COV_SEQID, 0, false));
+                        alnResults.emplace_back(realigner->align(win, winLen, isReverse && targetIsProfile == false, key, tLen));
                     }
                 }
                 data = Util::skipLine(data);
@@ -309,6 +356,13 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 
             // Recompute if not all the backtraces are present
             MultipleAlignment::MSAResult res = aligner.computeMSA(&centerSequence, seqSet, alnResults, true);
+            // back to target coordinates before the filter reorders the hits and they are written out
+            for (size_t i = 0; i < alnResults.size(); i++) {
+                if (alnResults[i].dbStartPos >= 0 && alnResults[i].dbEndPos >= 0) {
+                    alnResults[i].dbStartPos += seqOffsets[i];
+                    alnResults[i].dbEndPos += seqOffsets[i];
+                }
+            }
             #ifdef RIBOSEEK
             // If the res[k][pos] is non-canonical letters, change it to ANY
             for (size_t k = 0; k < res.setSize; k++) {
@@ -368,8 +422,10 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 
             MultipleAlignment::deleteMSA(&res);
             seqSet.clear();
+            seqOffsets.clear();
         }
         delete[] pNullBuffer;
+        delete realigner;
     }
     resultWriter.close(returnAlnRes == false || writePlain == true);
     if (writePlain) {
@@ -403,7 +459,7 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
 #endif
 
     if (MMseqsMPI::isMaster() && returnAlnRes == false) {
-        DBReader<unsigned int>::softlinkDb(par.db1, par.db4, DBFiles::SEQUENCE_ANCILLARY);
+        DBReader<DBKeyType>::softlinkDb(par.db1, par.db4, DBFiles::SEQUENCE_ANCILLARY);
     }
 
     return EXIT_SUCCESS;
@@ -416,4 +472,3 @@ int result2profile(int argc, const char **argv, const Command &command) {
 int filterresult(int argc, const char **argv, const Command &command) {
     return result2profile(argc, argv, command, true);
 }
-

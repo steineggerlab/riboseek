@@ -7,6 +7,10 @@ set(rnautils_source_files
     rnautils/StrandClust.cpp
     rnautils/EnvAlign.cpp
     rnautils/RedKmerMatcher.cpp
+    rnautils/SeqStoreTools.cpp
+    rnautils/SeqStorePairs.cpp
+    rnautils/SeqStoreKmers.cpp
+    rnautils/SeqStoreClust.cpp
     rnautils/RnaAlign.cpp
     rnautils/RnaGcStat.cpp
     rnautils/FragmentMerge.cpp
