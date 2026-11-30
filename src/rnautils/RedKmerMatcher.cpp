@@ -1189,6 +1189,149 @@ void strandPairs(const std::string &tmpDb, DBReader<unsigned int> &seqDbr, const
     TwoHit twoHit = strands.clusterPairs ? twoHitFromEnv() : TwoHit();
     if (twoHit.ungapped) twoHit = TwoHit();
     size_t twoHitIn = 0, twoHitOut = 0;
+    // RIBOSEEK_KMER_PAIRONCE=1 (both-strand dinucleotide db): each unit pair once.  The k-mer groups list most pairs
+    // under both units (A+ -> B+ with B+ -> A+, A+ -> B- with B+ -> A-: the same pair mirrored); the copy under the higher
+    // unit number is dropped when the one under the lower is there, units numbered by the db's .lookup names
+    // ('<prefix><number><strand>'), self pairs kept -- the lines igrtool pairdedup keeps.  The canonical pairs
+    // (lower unit, higher unit, relative strand) of the forward copies are collected per hash bucket of the lower unit,
+    // buckets sized to RIBOSEEK_KMER_PAIRONCE_MEM GB (16), and each reverse copy found among them is marked.
+    std::vector<uint64_t> dropLine;
+    std::vector<size_t> lineStart;
+    size_t pairOnceDropped = 0;
+    const char *onceEnv = getenv("RIBOSEEK_KMER_PAIRONCE");
+    // RIBOSEEK_KMER_PAIRONCE=2: check mode -- every pair written, the ones mode 1 drops listed in <out>.paironce_dropped
+    // ('query key <tab> the written line'), to compare with igrtool pairdedup on the same output
+    const int onceMode = (onceEnv != NULL && (*onceEnv == '1' || *onceEnv == '2')) ? *onceEnv - '0' : 0;
+    const bool pairOnce = onceMode > 0 && strands.clusterPairs == false && strands.nucleotide == false;
+    std::vector<std::string> onceDroppedText(pairOnce && onceMode == 2 ? par.threads : 0);
+    if (pairOnce) {
+        Timer onceTimer;
+        std::vector<uint32_t> unitOfKey(size_t(seqDbr.getLastKey()) + 1, UINT32_MAX);
+        {
+            const std::string lookupFile = par.db1 + ".lookup";
+            FILE *lf = fopen(lookupFile.c_str(), "r");
+            if (lf == NULL) {
+                Debug(Debug::ERROR) << "RIBOSEEK_KMER_PAIRONCE: cannot open " << lookupFile << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+            char *line = NULL;
+            size_t cap = 0;
+            ssize_t n;
+            while ((n = getline(&line, &cap, lf)) > 0) {
+                char *tab = strchr(line, '\t');
+                if (tab == NULL) continue;
+                const unsigned long key = strtoul(line, NULL, 10);
+                char *name = tab + 1, *e = strchr(name, '\t');
+                if (e == NULL) e = name + strlen(name);
+                while (e > name && (e[-1] == '\n' || e[-1] == '\r')) e--;
+                if (e - name < 2 || (e[-1] != '+' && e[-1] != '-')) {
+                    Debug(Debug::ERROR) << "RIBOSEEK_KMER_PAIRONCE: lookup name without strand: " << std::string(name, e) << "\n";
+                    EXIT(EXIT_FAILURE);
+                }
+                char *d = e - 1;
+                while (d > name && d[-1] >= '0' && d[-1] <= '9') d--;
+                if (d == e - 1) {
+                    Debug(Debug::ERROR) << "RIBOSEEK_KMER_PAIRONCE: lookup name without a number: " << std::string(name, e) << "\n";
+                    EXIT(EXIT_FAILURE);
+                }
+                const unsigned long u = strtoul(d, NULL, 10);
+                if (u >= (1UL << 31)) {
+                    Debug(Debug::ERROR) << "RIBOSEEK_KMER_PAIRONCE: unit number >= 2^31: " << std::string(name, e) << "\n";
+                    EXIT(EXIT_FAILURE);
+                }
+                if (key < unitOfKey.size()) unitOfKey[key] = static_cast<uint32_t>(u);
+            }
+            free(line);
+            fclose(lf);
+        }
+        const size_t nEnt = pref.getSize();
+        lineStart.assign(nEnt + 1, 0);
+        size_t nLines = 0;
+        for (size_t i = 0; i < nEnt; i++) nLines += pref.getEntryLen(i) / 12;  // estimate (>= 12 bytes per line) for B
+        const char *memEnv = getenv("RIBOSEEK_KMER_PAIRONCE_MEM");
+        const double memGb = (memEnv != NULL && *memEnv != '\0') ? atof(memEnv) : 16.0;
+        const size_t B = std::max<size_t>(1, static_cast<size_t>(double(nLines) / 2 * 8 * 1.5 / (memGb * 1e9)) + 1);
+        uint32_t maxUnit = 0;
+        for (uint32_t u : unitOfKey) if (u != UINT32_MAX) maxUnit = std::max(maxUnit, u);
+        // per bucket: the forward pairs of each lower unit lo are F[first[lo], first[lo] + count[lo])
+        std::vector<uint64_t> first(size_t(maxUnit) + 1, 0);
+        std::vector<uint32_t> count(size_t(maxUnit) + 1, 0);
+        auto bucketOf = [B](uint64_t lo) { return size_t(((lo + 1) * 0x9E3779B97F4A7C15ULL) >> 33) % B; };
+        auto unitOf = [&](unsigned int key) -> uint64_t {
+            if (key >= unitOfKey.size() || unitOfKey[key] == UINT32_MAX) {
+                Debug(Debug::ERROR) << "RIBOSEEK_KMER_PAIRONCE: key " << key << " not in the lookup\n";
+                EXIT(EXIT_FAILURE);
+            }
+            return unitOfKey[key];
+        };
+        for (size_t b = 0; b < B; b++) {
+            std::vector<std::vector<uint64_t>> part(par.threads);
+#pragma omp parallel for schedule(dynamic, 1000) num_threads(par.threads)
+            for (size_t i = 0; i < nEnt; i++) {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                const unsigned int qKey = pref.getDbKey(i);
+                const uint64_t uq = unitOf(qKey);
+                char *data = pref.getData(i, thread_idx);
+                size_t n = 0;
+                while (*data != '\0') {
+                    hit_t h = QueryMatcher::parsePrefilterHit(data);
+                    data = Util::skipLine(data);
+                    n++;
+                    const uint64_t ut = unitOf(h.seqId);
+                    // a reverse copy with no '-' entry for the member is not written (below), so it does not count
+                    if (h.prefScore < 0 && strands.partner[h.seqId] == UINT_MAX) continue;
+                    if (uq < ut && bucketOf(uq) == b) part[thread_idx].push_back((uq << 32) | (ut << 1) | (h.prefScore < 0 ? 1 : 0));
+                }
+                if (b == 0) lineStart[i + 1] = n;
+            }
+            if (b == 0) {
+                for (size_t i = 0; i < nEnt; i++) lineStart[i + 1] += lineStart[i];
+                dropLine.assign((lineStart[nEnt] + 63) / 64, 0);
+            }
+            std::vector<uint64_t> F;
+            {
+                size_t n = 0;
+                for (auto &v : part) n += v.size();
+                F.reserve(n);
+                for (auto &v : part) { F.insert(F.end(), v.begin(), v.end()); std::vector<uint64_t>().swap(v); }
+            }
+            SORT_PARALLEL(F.begin(), F.end());
+            F.erase(std::unique(F.begin(), F.end()), F.end());
+            std::fill(count.begin(), count.end(), 0);
+            for (size_t j = 0; j < F.size(); j++) {
+                const uint64_t lo = F[j] >> 32;
+                if (count[lo]++ == 0) first[lo] = j;
+            }
+#pragma omp parallel for schedule(dynamic, 1000) num_threads(par.threads) reduction(+:pairOnceDropped)
+            for (size_t i = 0; i < nEnt; i++) {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                const unsigned int qKey = pref.getDbKey(i);
+                const uint64_t uq = unitOf(qKey);
+                char *data = pref.getData(i, thread_idx);
+                size_t line = lineStart[i];
+                while (*data != '\0') {
+                    hit_t h = QueryMatcher::parsePrefilterHit(data);
+                    data = Util::skipLine(data);
+                    const uint64_t ut = unitOf(h.seqId);
+                    if (uq > ut && bucketOf(ut) == b && count[ut] > 0 &&
+                        std::binary_search(F.begin() + first[ut], F.begin() + first[ut] + count[ut],
+                                           (ut << 32) | (uq << 1) | (h.prefScore < 0 ? 1 : 0))) {
+                        __atomic_fetch_or(&dropLine[line >> 6], uint64_t(1) << (line & 63), __ATOMIC_RELAXED);
+                        pairOnceDropped++;
+                    }
+                    line++;
+                }
+            }
+        }
+        Debug(Debug::INFO) << "Pair once: " << pairOnceDropped << " mirrored copies of " << lineStart[nEnt] << " pairs marked ("
+                           << B << " bucket" << (B > 1 ? "s" : "") << ") " << onceTimer.lap() << "\n";
+    }
     Debug::Progress progress(pref.getSize());
 #pragma omp parallel num_threads(par.threads) reduction(+:dropped, twoHitIn, twoHitOut)
     {
@@ -1252,9 +1395,16 @@ void strandPairs(const std::string &tmpDb, DBReader<unsigned int> &seqDbr, const
                 if (outRev.empty() == false) dbw.writeData(outRev.c_str(), outRev.size(), 2 * r + 1, thread_idx);
                 continue;
             }
+            size_t line = pairOnce ? lineStart[i] : 0;
             while (*data != '\0') {
                 hit_t h = QueryMatcher::parsePrefilterHit(data);
                 data = Util::skipLine(data);
+                bool onceDrop = false;
+                if (pairOnce) {
+                    const size_t l = line++;
+                    onceDrop = dropLine[l >> 6] >> (l & 63) & 1;
+                    if (onceDrop && onceMode == 1) continue;
+                }
                 if (h.prefScore < 0) {
                     // reverse: the stored diagonal is query '-' vs target '+'; write query '+' vs target '-'
                     const unsigned int tMinus = strands.partner[h.seqId];
@@ -1269,11 +1419,22 @@ void strandPairs(const std::string &tmpDb, DBReader<unsigned int> &seqDbr, const
                 }
                 size_t len = QueryMatcher::prefilterHitToBuffer(buffer, h);
                 out.append(buffer, len);
+                if (onceDrop) {
+                    std::string &d = onceDroppedText[thread_idx];
+                    d += SSTR(qKey); d += '\t'; d.append(buffer, len);
+                }
             }
             dbw.writeData(out.c_str(), out.size(), qKey, thread_idx);
         }
     }
     dbw.close();
+    if (pairOnce && onceMode == 2) {
+        const std::string fn = par.db2 + ".paironce_dropped";
+        FILE *f = fopen(fn.c_str(), "w");
+        if (f == NULL) { Debug(Debug::ERROR) << "cannot write " << fn << "\n"; EXIT(EXIT_FAILURE); }
+        for (const std::string &d : onceDroppedText) fwrite(d.data(), 1, d.size(), f);
+        fclose(f);
+    }
     pref.close();
     if (dropped > 0) {
         Debug(Debug::WARNING) << dropped << " opposite-strand pairs dropped: no '-' entry for the member\n";

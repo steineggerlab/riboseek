@@ -14,10 +14,16 @@
 //   5. the chain is written as one alignment (the bridges' gaps in its backtrace) when it passes -e / -c / --cov-mode,
 //      E-value from the chain score with the same gapped statistics as align.
 // Sequences are taken as stored (dinucleotide-encoded, amino acid typed dbs). Raw scores in matrix units (bit factor 2).
+// RIBOSEEK_CHAIN_SEEDMIN=<min>: pairs whose best ungapped +1/-1 nucleotide segment on the prefilter diagonal scores
+// below min are skipped before the word hits (most failed pairs are lone chance k-mers). RIBOSEEK_CHAIN_NOSELF=1: no
+// identity alignment of a query entry with itself. RIBOSEEK_CHAIN_BAND=<b>: word hits only within b diagonals of the
+// prefilter diagonal (long pairs otherwise collect chance word hits all over, chained in quadratic time).
 // Options: --chain-word word length, --chain-xdrop ungapped X-drop, --chain-min-hsp minimum HSP score,
 // --chain-bridge longest bridge in letters, --chain-max-hsp HSPs kept per pair (best first), --chain-extend end
 // extension X-drop, --chain-extend-eval only chains this significant are extended (most chains are chance ones).
 // Gaps cost open + extend x (length - 1) in the extension, as in align.
+#include <cctype>
+#include <cstring>
 #include "LocalParameters.h"
 #include "Debug.h"
 #include "DBReader.h"
@@ -231,13 +237,48 @@ int chainalign(int argc, const char **argv, const Command &command) {
     Debug(Debug::INFO) << "word " << W << ", ungapped X-drop " << XU << ", min HSP " << minHsp << ", bridge "
                        << maxBridge << ", HSPs per pair " << maxHsp << ", end extension X-drop " << XG << " (chains with E <= " << XE << ")\n";
     const uint64_t wordMask = (W == 12) ? ~0ULL : ((1ULL << (5 * W)) - 1);
+    // RIBOSEEK_CHAIN_SEEDMIN=<min>: seed-diagonal filter before the word hits -- a pair is aligned only when the best
+    // ungapped segment (nucleotide match +1, mismatch / unknown -1) on its prefilter diagonal (query position minus
+    // target position, as kmermatcher writes it) scores >= min; a lone k-mer of k nt scores k
+    int seedMin = 0;
+    if (const char *e = getenv("RIBOSEEK_CHAIN_SEEDMIN")) {
+        if (*e != '\0' && (sscanf(e, "%d", &seedMin) != 1 || seedMin < 1)) {
+            Debug(Debug::ERROR) << "RIBOSEEK_CHAIN_SEEDMIN must be a positive score\n";
+            return EXIT_FAILURE;
+        }
+    }
+    int chainBand = 0;
+    if (const char *e = getenv("RIBOSEEK_CHAIN_BAND")) {
+        if (*e != '\0' && (sscanf(e, "%d", &chainBand) != 1 || chainBand < 1)) {
+            Debug(Debug::ERROR) << "RIBOSEEK_CHAIN_BAND must be a positive number of diagonals\n";
+            return EXIT_FAILURE;
+        }
+    }
+    const char *noSelfEnv = getenv("RIBOSEEK_CHAIN_NOSELF");
+    const bool noSelf = noSelfEnv != NULL && *noSelfEnv == '1';
+    // dinucleotide-db letter -> first nucleotide (igrtool encode: DI by (first, second), HEAD = second missing), 4 unknown
+    unsigned char firstNt[256];
+    memset(firstNt, 4, sizeof(firstNt));
+    {
+        const char *DI = "CGLQ" "DFRK" "MAPI" "ENHS", *HEAD = "TVWY";
+        for (int k = 0; k < 16; k++) {
+            firstNt[static_cast<unsigned char>(DI[k])] = firstNt[static_cast<unsigned char>(tolower(DI[k]))] = k / 4;
+        }
+        for (int k = 0; k < 4; k++) {
+            firstNt[static_cast<unsigned char>(HEAD[k])] = firstNt[static_cast<unsigned char>(tolower(HEAD[k]))] = k;
+        }
+    }
+    if (seedMin > 0) {
+        Debug(Debug::INFO) << "seed-diagonal filter: pairs aligned when the ungapped +1/-1 score on the prefilter diagonal >= "
+                           << seedMin << "\n";
+    }
 
     DBWriter writer(par.db4.c_str(), par.db4Index.c_str(), par.threads, par.compressed, Parameters::DBTYPE_ALIGNMENT_RES);
     writer.open();
 
-    size_t nPairs = 0, nNoHsp = 0, nPassed = 0, nHsp = 0, nChained = 0, nExtLetters = 0;
+    size_t nPairs = 0, nNoHsp = 0, nPassed = 0, nHsp = 0, nChained = 0, nExtLetters = 0, nSeedDrop = 0, nSelfSkip = 0;
     Debug::Progress progress(prefdbr.getSize());
-#pragma omp parallel reduction(+: nPairs, nNoHsp, nPassed, nHsp, nChained, nExtLetters)
+#pragma omp parallel reduction(+: nPairs, nNoHsp, nPassed, nHsp, nChained, nExtLetters, nSeedDrop, nSelfSkip)
     {
         unsigned int thread_idx = 0;
 #ifdef OPENMP
@@ -325,6 +366,26 @@ int chainalign(int argc, const char **argv, const Command &command) {
                 if (Util::canBeCovered(par.covThr, par.covMode, static_cast<float>(qLen), static_cast<float>(tLen)) == false) {
                     continue;
                 }
+                // RIBOSEEK_CHAIN_NOSELF=1: a query entry's hit on itself (the identity alignment) is skipped
+                if (noSelf && h.seqId == qKey) {
+                    nSelfSkip++;
+                    continue;
+                }
+                if (seedMin > 0) {
+                    const int d = static_cast<short>(h.diagonal);
+                    const int lo = std::max(0, d), hi = std::min(qLen, tLen + d);
+                    int run = 0, top = 0;
+                    for (int k = lo; k < hi && top < seedMin; k++) {
+                        const unsigned char a = firstNt[static_cast<unsigned char>(qSeq[k])];
+                        run += (a < 4 && a == firstNt[static_cast<unsigned char>(tSeq[k - d])]) ? 1 : -1;
+                        if (run < 0) run = 0;
+                        if (run > top) top = run;
+                    }
+                    if (top < seedMin) {
+                        nSeedDrop++;
+                        continue;
+                    }
+                }
                 t.resize(tLen);
                 for (int k = 0; k < tLen; k++) {
                     t[k] = subMat.aa2num[static_cast<int>(tSeq[k])];
@@ -335,14 +396,27 @@ int chainalign(int argc, const char **argv, const Command &command) {
                 }
                 hsps.clear();
                 code = 0;
-                for (int tp = 0; tp < tLen; tp++) {
+                // RIBOSEEK_CHAIN_BAND: word hits only on diagonals within the band around the prefilter diagonal (the
+                // target scan limited to the positions such a diagonal can reach); off for diagonals past 16 bits
+                const int sd = static_cast<short>(h.diagonal);
+                const bool banded = chainBand > 0 && qLen < 32768 && tLen < 32768;
+                int tpFrom = 0, tpTo = tLen;
+                if (banded) {
+                    tpFrom = std::max(0, -sd - chainBand - W);
+                    tpTo = std::min(tLen, qLen - sd + chainBand + W);
+                }
+                const int tpFirst = tpFrom + W - 1;
+                for (int tp = tpFrom; tp < tpTo; tp++) {
                     code = ((code << 5) | t[tp]) & wordMask;
-                    if (tp < W - 1) {
+                    if (tp < tpFirst) {
                         continue;
                     }
                     const size_t b = (code * 0x9E3779B97F4A7C15ULL) >> 32 & (hsize - 1);
                     for (int qp = head[b]; qp >= 0; qp = next[qp]) {
                         if (qCode[qp] != code) {
+                            continue;
+                        }
+                        if (banded && std::abs(qp - tp - sd) > chainBand) {
                             continue;
                         }
                         const int d = qp - tp + tLen;
@@ -555,7 +629,7 @@ int chainalign(int argc, const char **argv, const Command &command) {
         }
     }
     writer.close();
-    Debug(Debug::INFO) << nPairs << " pairs, " << nNoHsp << " without an HSP, " << nHsp << " HSPs, " << nChained
+    Debug(Debug::INFO) << nPairs << " pairs, " << nSelfSkip << " self hits skipped, " << nSeedDrop << " dropped by the seed-diagonal filter, " << nNoHsp << " without an HSP, " << nHsp << " HSPs, " << nChained
                        << " HSPs in the best chains, " << nExtLetters << " columns added by end extension, " << nPassed
                        << " alignments written\n";
     prefdbr.close();
