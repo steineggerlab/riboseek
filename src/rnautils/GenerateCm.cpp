@@ -631,18 +631,19 @@ static bool finishCmBuild(LocalParameters &par, CmBuildCtx &ctx, unsigned int ke
     // pure byte-equality and qsc/qid stay disabled (we set qsc=-50 and
     // qid="0" by default since the loaded subMat is dinucleotide).
     if (ctx.doMsaFilter && stoSeqs.size() > 1) {
-        std::vector<unsigned char> encBuf;
-        std::vector<const char *> rowPtrs;
         const int N = static_cast<int>(stoSeqs.size());
         const int L = static_cast<int>(stoSeqs[0].aln.size());
-        encBuf.assign(static_cast<size_t>(N) * static_cast<size_t>(L), MultipleAlignment::GAP);
-        rowPtrs.assign(N, nullptr);
+        // MsaFilter compares rows with SIMD loads of whole vectors: each row must start SIMD-aligned and
+        // be gap-padded past L (as MultipleAlignment::initX lays them out). Tightly packed rows gave
+        // misaligned loads (SIGSEGV on x86) and read the next row's first bases as this row's tail.
+        char **rows = MultipleAlignment::initX(static_cast<size_t>(L), static_cast<size_t>(N));
+        std::vector<const char *> rowPtrs(N, nullptr);
         for (int i = 0; i < N; ++i) {
-            unsigned char *dst = encBuf.data() + static_cast<size_t>(i) * static_cast<size_t>(L);
+            unsigned char *dst = reinterpret_cast<unsigned char *>(rows[i]);
             const std::string &aln = stoSeqs[i].aln;
             const int copyLen = std::min(L, static_cast<int>(aln.size()));
             for (int p = 0; p < copyLen; ++p) dst[p] = encodeAlignedNuc(aln[p]);
-            rowPtrs[i] = reinterpret_cast<const char *>(dst);
+            rowPtrs[i] = rows[i];
         }
         bool *keptRaw = new bool[N];
         // --cmbuild-filter-ladder N: if more than N rows pass at --max-seq-id, filter again at 0.9
@@ -667,6 +668,8 @@ static bool finishCmBuild(LocalParameters &par, CmBuildCtx &ctx, unsigned int ke
             if (keptRaw[i]) keptSeqs.push_back(std::move(stoSeqs[i]));
         }
         delete[] keptRaw;
+        free(rows[0]);
+        delete[] rows;
         stoSeqs = std::move(keptSeqs);
         if (stoSeqs.empty()) {
             err = "MSA filter removed all rows for key " + std::to_string(key);
