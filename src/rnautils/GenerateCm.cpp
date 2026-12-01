@@ -204,6 +204,7 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                                const std::string &mergedTargetDb,
                                const std::string &mergedResultDb,
                                int threads,
+                               bool firstIterationOnly,
                                std::string &error) {
     if (targetDbs.empty() || targetDbs.size() != resultDbs.size()) {
         error = "target/result DB list sizes do not match";
@@ -392,7 +393,11 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
         resultWriter.open();
         for (size_t qi = 0; qi < qDbr.getSize(); ++qi) {
             const unsigned int queryKey = qDbr.getDbKey(qi);
-            std::string out;
+            // (E-value, remapped line); with --cmbuild-first-iteration each result DB is cut at its own
+            // first E-value decrease (start of its iteration 2) and the kept rows of all DBs are then
+            // sorted by E-value, so the merged list is one iteration-1 block. Cutting the plain
+            // concatenation instead would stop at the end of the first DB and drop every later DB.
+            std::vector<std::pair<double, std::string> > lines;
             for (size_t ri = 0; ri < rReaders.size(); ++ri) {
                 DBReader<unsigned int> &rDbr = *rReaders[ri];
                 const size_t rid = rDbr.getId(queryKey);
@@ -403,6 +408,7 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                 const size_t blockLen = rDbr.getEntryLen(rid);
                 size_t pos = 0;
                 const size_t usable = (blockLen == 0 ? 0 : blockLen - 1);
+                double prevEval = -1.0;
                 while (pos < usable) {
                     const size_t lineStart = pos;
                     while (pos < usable && block[pos] != '\n') {
@@ -422,16 +428,42 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                     if (tabPos <= lineStart || tabPos >= lineEnd) {
                         continue;
                     }
+                    // result line: key score seqId evalue ... -> E-value follows the third tab
+                    double ev = 0.0;
+                    {
+                        size_t f = lineStart;
+                        int tabs = 0;
+                        while (f < lineEnd && tabs < 3) {
+                            if (block[f] == '\t') ++tabs;
+                            ++f;
+                        }
+                        if (tabs == 3) ev = std::strtod(block + f, NULL);
+                    }
+                    if (firstIterationOnly) {
+                        if (prevEval >= 0.0 && ev < prevEval) break;
+                        prevEval = ev;
+                    }
                     const unsigned int oldKey = static_cast<unsigned int>(
                         std::strtoul(block + lineStart, NULL, 10));
                     std::unordered_map<unsigned int, unsigned int>::const_iterator it = keyMaps[ri].find(oldKey);
                     if (it == keyMaps[ri].end()) {
                         continue;
                     }
-                    out.append(SSTR(it->second));
-                    out.append(block + tabPos, lineEnd - tabPos);
-                    out.push_back('\n');
+                    std::string line = SSTR(it->second);
+                    line.append(block + tabPos, lineEnd - tabPos);
+                    line.push_back('\n');
+                    lines.push_back(std::make_pair(ev, line));
                 }
+            }
+            if (firstIterationOnly) {
+                std::stable_sort(lines.begin(), lines.end(),
+                                 [](const std::pair<double, std::string> &a, const std::pair<double, std::string> &b) {
+                                     return a.first < b.first;
+                                 });
+            }
+            std::string out;
+            for (size_t li = 0; li < lines.size(); ++li) {
+                out.append(lines[li].second);
             }
             resultWriter.writeData(out.c_str(), out.size(), queryKey, 0, true, true);
         }
@@ -612,14 +644,23 @@ static bool finishCmBuild(LocalParameters &par, CmBuildCtx &ctx, unsigned int ke
             for (int p = 0; p < copyLen; ++p) dst[p] = encodeAlignedNuc(aln[p]);
             rowPtrs[i] = reinterpret_cast<const char *>(dst);
         }
-        ctx.msaFilter->filter(N, L,
-                              static_cast<int>(par.covMSAThr * 100),
-                              ctx.qid_vec, par.qsc,
-                              static_cast<int>(par.filterMaxSeqId * 100),
-                              par.Ndiff, par.filterMinEnable,
-                              rowPtrs.data(), false);
         bool *keptRaw = new bool[N];
-        ctx.msaFilter->getKept(keptRaw, N);
+        // --cmbuild-filter-ladder N: if more than N rows pass at --max-seq-id, filter again at 0.9
+        // (rMSA's hhfilter -id 99 -> -id 90 step)
+        const float seqIdSteps[2] = {par.filterMaxSeqId, 0.9f};
+        for (int step = 0; step < 2; ++step) {
+            ctx.msaFilter->filter(N, L,
+                                  static_cast<int>(par.covMSAThr * 100),
+                                  ctx.qid_vec, par.qsc,
+                                  static_cast<int>(seqIdSteps[step] * 100),
+                                  par.Ndiff, par.filterMinEnable,
+                                  rowPtrs.data(), false);
+            ctx.msaFilter->getKept(keptRaw, N);
+            if (par.cmbuildFilterLadder <= 0 || seqIdSteps[0] <= seqIdSteps[1]) break;
+            int nKept = 0;
+            for (int i = 0; i < N; ++i) nKept += keptRaw[i] ? 1 : 0;
+            if (nKept <= par.cmbuildFilterLadder) break;
+        }
         std::vector<AlnSeq> keptSeqs;
         keptSeqs.reserve(N);
         for (int i = 0; i < N; ++i) {
@@ -741,6 +782,30 @@ bool buildQueryCmText(LocalParameters &par, CmBuildCtx &ctx, size_t id,
             }
 
             Matcher::readAlignmentResults(alnResults, resultReader.getData(id, thread_idx), false);
+
+            // Seed selection. --cmbuild-first-iteration 1: only the first block of the list. A multi-
+            // iteration search appends each iteration's hits sorted by E-value, so the first E-value
+            // decrease starts iteration 2. Then --cmlite-msa-eval, then the --cmbuild-max-seeds best by score.
+            if (par.cmbuildFirstIteration != 0) {
+                size_t blockEnd = alnResults.size();
+                for (size_t i = 1; i < alnResults.size(); ++i) {
+                    if (alnResults[i].eval < alnResults[i - 1].eval) { blockEnd = i; break; }
+                }
+                alnResults.resize(blockEnd);
+            }
+            if (par.cmbuildFirstIteration != 0 || par.cmbuildMaxSeeds > 0) {
+                std::vector<Matcher::result_t> kept;
+                kept.reserve(alnResults.size());
+                for (size_t i = 0; i < alnResults.size(); ++i) {
+                    if (alnResults[i].eval <= par.cmliteMsaEvalThr) kept.push_back(alnResults[i]);
+                }
+                std::stable_sort(kept.begin(), kept.end(),
+                                 [](const Matcher::result_t &a, const Matcher::result_t &b) { return a.score > b.score; });
+                if (par.cmbuildMaxSeeds > 0 && kept.size() > static_cast<size_t>(par.cmbuildMaxSeeds)) {
+                    kept.resize(static_cast<size_t>(par.cmbuildMaxSeeds));
+                }
+                alnResults.swap(kept);
+            }
 
             std::vector<AlnSeq> stoSeqs;
             stoSeqs.reserve(alnResults.size() + 1);
@@ -1002,8 +1067,11 @@ static void calibrateIfRequested(const LocalParameters &par, std::string &cmText
     char *calText = NULL;
     size_t calLen = 0;
     char calErr[128];
+    // --cm-calibrate 3: glocal Inside only (Infernal EXP_CM_GI = 1), written as a COM line that cmsearch reads
+    // in its default glocal Inside mode (Infernal itself needs all four modes)
     if (riboseek_cmcalibrate(cmText.c_str(), cmText.size(), par.cmCalibrateLen,
-                             par.cmCalibrate == 2 ? 1 : 0, &calText, &calLen, calErr) == 0) {
+                             par.cmCalibrate == 2 ? 1 : 0, par.cmCalibrate == 3 ? 1 : -1,
+                             &calText, &calLen, calErr) == 0) {
         cmText.assign(calText, calLen);
         free(calText);
     } else {
@@ -1042,7 +1110,9 @@ static int cmbuildFromMsaDb(LocalParameters &par) {
     Debug(Debug::INFO) << "MSA database size: " << msaReader.getSize() << "\n";
     if (par.cmCalibrate != 0) {
         Debug(Debug::INFO) << "cmbuild: calibrating CM E-values (cmcalibrate -L " << par.cmCalibrateLen
-                           << (par.cmCalibrate == 2 ? " --random" : "") << "); expect ~10-90 CPU-min per CM\n";
+                           << (par.cmCalibrate == 2 ? " --random" : "")
+                           << (par.cmCalibrate == 3 ? ", glocal Inside mode only, written as a COM line" : "")
+                           << "); expect ~10-90 CPU-min per CM\n";
     }
 
     SubstitutionMatrix subMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0f, 0.0f);
@@ -1142,15 +1212,15 @@ static size_t countPositionalArgs(int argc, const char **argv, const std::vector
 
 int cmbuild(int argc, const char **argv, const Command &command) {
     LocalParameters &par = LocalParameters::getLocalInstance();
-    // Defaults for the optional MSA row filter (off; rMSA-style cov+id+Ndiff
-    // when the user opts in via --filter-msa 1). qsc disabled because our
-    // substitution matrix is dinucleotide so qsc scores would be in the wrong
+    // Defaults for the MSA row filter on the seed: rMSA-style hhfilter -id 99 -cov 50 -diff 0 (ladder to
+    // -id 90 above --cmbuild-filter-ladder rows). On for search-result input, off for MSA DB input.
+    // qsc disabled because our substitution matrix is dinucleotide so qsc scores would be in the wrong
     // space; cov + filterMaxSeqId + Ndiff are pure byte comparisons and unaffected.
-    par.filterMsa = 0;
+    par.filterMsa = 1;
     par.qsc = -50.0f;
     par.covMSAThr = 0.5f;
     par.filterMaxSeqId = 0.99f;
-    par.Ndiff = 128;
+    par.Ndiff = 0;
 
     // riboseek cmbuild msaDB outputCMDB
     if (countPositionalArgs(argc, argv, *command.params) == 2) {
@@ -1158,6 +1228,7 @@ int cmbuild(int argc, const char **argv, const Command &command) {
         msaCommand.databases.clear();
         msaCommand.databases.push_back({"msaDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, NULL});
         msaCommand.databases.push_back({"outputCMDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::genericDb});
+        par.filterMsa = 0;  // a given MSA is used as is unless --filter-msa 1
         par.parseParameters(argc, argv, msaCommand, true, 0, 0);
         cmInfernalGlobalInit();
         return cmbuildFromMsaDb(par);
@@ -1218,7 +1289,7 @@ int cmbuild(int argc, const char **argv, const Command &command) {
                            << " target/result DB pairs next to output CM DB\n";
         if (!mergeCmbuildInputs(par.db1, targetDbList, resultDbList,
                                 mergedTargetDb, mergedResultDb,
-                                par.threads, mergeErr)) {
+                                par.threads, par.cmbuildFirstIteration != 0, mergeErr)) {
             Debug(Debug::ERROR) << "cmbuild: failed to merge multi-DB input: " << mergeErr << "\n";
             return EXIT_FAILURE;
         }
@@ -1265,7 +1336,9 @@ int cmbuild(int argc, const char **argv, const Command &command) {
 
     if (par.cmCalibrate != 0) {
         Debug(Debug::INFO) << "cmbuild: calibrating CM E-values (cmcalibrate -L " << par.cmCalibrateLen
-                           << (par.cmCalibrate == 2 ? " --random" : "") << "); expect ~10-90 CPU-min per CM\n";
+                           << (par.cmCalibrate == 2 ? " --random" : "")
+                           << (par.cmCalibrate == 3 ? ", glocal Inside mode only, written as a COM line" : "")
+                           << "); expect ~10-90 CPU-min per CM\n";
     }
     Debug::Progress progress(resultReader.getSize());
 

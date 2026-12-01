@@ -12,6 +12,8 @@
 
 #include <fstream>
 #include <unordered_set>
+#include <cstdio>
+#include <functional>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -267,7 +269,38 @@ struct InfHit {
     float seqId = -1.0f;
     unsigned int dbKey = 0;
     unsigned int dbLen = 0;
+    // --cm-hit-dedup: hash and length of the hit's target sequence (aligned span, hit strand)
+    size_t seqHash = 0;
+    int seqLen = 0;
 };
+
+// Calibration written by cmbuild --cm-calibrate 3 for one Infernal mode, as a COM line:
+// "COM    [riboseek one-mode calibration] ECMGI    lambda mu_extrap mu_orig dbsize nrandhits tailp"
+struct OneModeCal {
+    bool valid = false;
+    int mode = -1;          // EXP_CM_GC / GI / LC / LI
+    double lambda = 0.0, muExtrap = 0.0, dbsize = 0.0, nrandhits = 0.0;
+};
+
+static OneModeCal parseOneModeCal(const std::string &cmText) {
+    OneModeCal c;
+    const std::string tag = "[riboseek one-mode calibration] ECM";
+    const size_t p = cmText.find(tag);
+    if (p == std::string::npos || p + tag.size() + 2 > cmText.size()) return c;
+    const std::string m = cmText.substr(p + tag.size(), 2);
+    if (m == "GC") c.mode = EXP_CM_GC;
+    else if (m == "GI") c.mode = EXP_CM_GI;
+    else if (m == "LC") c.mode = EXP_CM_LC;
+    else if (m == "LI") c.mode = EXP_CM_LI;
+    else return c;
+    double muOrig = 0.0;
+    if (std::sscanf(cmText.c_str() + p + tag.size() + 2, "%lf %lf %lf %lf %lf",
+                    &c.lambda, &c.muExtrap, &muOrig, &c.dbsize, &c.nrandhits) == 5
+        && c.lambda > 0.0 && c.dbsize > 0.0 && c.nrandhits > 0.0) {
+        c.valid = true;
+    }
+    return c;
+}
 
 // scan one strand-oriented window with Infernal
 InfHit scanRegionInfernal(const InfModel &model, CM_t *tcm, const std::string &regionSeq) {
@@ -444,6 +477,15 @@ InfHit scanRegionInfernal(const InfModel &model, CM_t *tcm, const std::string &r
     return h;
 }
 
+// hash the hit's sequence in the scanned (strand-oriented) window; call before finalizeHit
+static void setHitSeqHash(InfHit &h, const std::string &scanned) {
+    const int a = std::max(1, std::min(h.start1, h.end1));
+    const int b = std::min(static_cast<int>(scanned.size()), std::max(h.start1, h.end1));
+    if (b < a) return;
+    h.seqLen = b - a + 1;
+    h.seqHash = std::hash<std::string>()(scanned.substr(static_cast<size_t>(a - 1), static_cast<size_t>(h.seqLen)));
+}
+
 // Coordinate remap window-local to absolute target coords
 void finalizeHit(InfHit &h, int strand, unsigned int tKey, unsigned int fullLen,
                  int offset, int regionLen) {
@@ -473,7 +515,7 @@ static InfModel makeModelFromCM(CM_t *cm, bool useInside, int alignOpts, bool al
 }
 
 static void processQueryModel(LocalParameters &par, const InfModel &model,
-                              unsigned int queryKey,
+                              const OneModeCal &oneModeCal, unsigned int queryKey,
                               DBReader<unsigned int> &seqDbr, DBReader<unsigned int> &resultReader,
                               DBWriter &resultWriter, BaseMatrix &subMat, NucleotideMatrix &nucMat,
                               int seqDecodeType, bool seqGpuDb, bool decodeSeqDinuc, size_t nThreads) {
@@ -544,9 +586,12 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
         }
 
         std::vector<InfHit> hits;
-        // residues rescanned for this query (window length x strands scanned), the default E-value Z
+        // residues rescanned for this query (window length x strands scanned), the default E-value Z;
+        // candidateResidues = full length of each candidate target, both strands (--cm-z-mode 1)
         double scannedResidues = 0.0;
-#pragma omp parallel num_threads(static_cast<int>(nThreads)) reduction(+:scannedResidues)
+        double candidateResidues = 0.0;
+        const bool hashHits = (par.cmHitDedup != 0);
+#pragma omp parallel num_threads(static_cast<int>(nThreads)) reduction(+:scannedResidues,candidateResidues)
         {
             unsigned int thread_idx = 0;
 #ifdef OPENMP
@@ -571,6 +616,7 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
                     if (tId == UINT_MAX) continue;
                     const int seqLen = static_cast<int>(seqDbr.getSeqLen(tId));
                     if (seqLen <= 0) continue;
+                    candidateResidues += 2.0 * static_cast<double>(seqLen);
 
                     // Rescore a WINDOW around the prefilter envelope, padded by W.
                     // Bounds DP by model size, not the target length.
@@ -602,6 +648,7 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
                     if (scanFwd) {
                         InfHit h = scanRegionInfernal(model, tcm, regionSeq);
                         if (h.valid) {
+                            if (hashHits) setHitSeqHash(h, regionSeq);
                             finalizeHit(h, +1, cand.tKey, static_cast<unsigned int>(seqLen), offset, regionLen);
                             localHits.push_back(h);
                         }
@@ -610,6 +657,7 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
                         const std::string revSeq = reverseComplement(regionSeq);
                         InfHit h = scanRegionInfernal(model, tcm, revSeq);
                         if (h.valid) {
+                            if (hashHits) setHitSeqHash(h, revSeq);
                             finalizeHit(h, -1, cand.tKey, static_cast<unsigned int>(seqLen), offset, regionLen);
                             localHits.push_back(h);
                         }
@@ -629,38 +677,73 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
             return a.end1 < b.end1;
         });
 
-        // E-values need a calibrated CM (ECM lines from Infernal cmcalibrate); otherwise E = 1.
-        // Infernal: E = Z_eff * exp(-lambda (s - mu_extrap)), Z_eff = Z / dbsize_cal * nrandhits,
-        // Z = residues rescanned for this query: the sum of its windows, once per strand scanned
-        // (as rMSA, which runs cmsearch on a file of hit windows). --db-size N instead sets
-        // Z = 2N, the whole-database convention of rnaalign and Infernal's cmsearch -Z.
-        const bool calibrated = (model.cm->flags & CMH_EXPTAIL_STATS) && model.cm->expA != NULL;
-        const ExpInfo_t *expInfo = NULL;
+        // E-values need a calibrated CM: ECM lines from Infernal cmcalibrate, or the one-mode COM line of
+        // cmbuild --cm-calibrate 3 when it is for the mode searched; otherwise E = 1.
+        // Infernal: E = Z_eff * exp(-lambda (s - mu_extrap)), Z_eff = Z / dbsize_cal * nrandhits.
+        // Z (--cm-z-mode 0, default) = residues rescanned for this query: the sum of its windows, once
+        // per strand scanned (as rMSA, which runs cmsearch on a file of hit windows). --cm-z-mode 1:
+        // full length of every candidate target, both strands. --db-size N instead sets Z = 2N, the
+        // whole-database convention of rnaalign and Infernal's cmsearch -Z.
+        const bool cmLocal = (model.cm->config_opts & CM_CONFIG_LOCAL) != 0;
+        const int expMode = cmLocal ? (model.useInside ? EXP_CM_LI : EXP_CM_LC)
+                                    : (model.useInside ? EXP_CM_GI : EXP_CM_GC);
+        bool haveEvalue = false;
+        double lambda = 0.0, muExtrap = 0.0, calDbsize = 0.0, nrandhits = 0.0;
+        if ((model.cm->flags & CMH_EXPTAIL_STATS) && model.cm->expA != NULL
+            && model.cm->expA[expMode] != NULL && model.cm->expA[expMode]->is_valid) {
+            const ExpInfo_t *e = model.cm->expA[expMode];
+            lambda = e->lambda; muExtrap = e->mu_extrap; calDbsize = e->dbsize;
+            nrandhits = static_cast<double>(e->nrandhits);
+            haveEvalue = true;
+        } else if (oneModeCal.valid && oneModeCal.mode == expMode) {
+            lambda = oneModeCal.lambda; muExtrap = oneModeCal.muExtrap; calDbsize = oneModeCal.dbsize;
+            nrandhits = oneModeCal.nrandhits;
+            haveEvalue = true;
+        }
         double effDbSize = 0.0;
-        if (calibrated) {
-            const bool cmLocal = (model.cm->config_opts & CM_CONFIG_LOCAL) != 0;
-            const int expMode = cmLocal ? (model.useInside ? EXP_CM_LI : EXP_CM_LC)
-                                        : (model.useInside ? EXP_CM_GI : EXP_CM_GC);
-            expInfo = model.cm->expA[expMode];
-            if (expInfo == NULL || !expInfo->is_valid) {
-                expInfo = NULL;
-            } else {
-                // --db-size, as in rnaalign, counts the residues of one strand
-                const size_t userDbSize = strtoull(par.dbSize.c_str(), NULL, 10);
-                const double Z = (userDbSize > 0) ? 2.0 * static_cast<double>(userDbSize) : scannedResidues;
-                effDbSize = Z / expInfo->dbsize * static_cast<double>(expInfo->nrandhits);
+        if (haveEvalue) {
+            // --db-size, as in rnaalign, counts the residues of one strand
+            const size_t userDbSize = strtoull(par.dbSize.c_str(), NULL, 10);
+            const double Z = (userDbSize > 0) ? 2.0 * static_cast<double>(userDbSize)
+                           : (par.cmZMode == 1 ? candidateResidues : scannedResidues);
+            effDbSize = Z / calDbsize * nrandhits;
+        }
+
+        // -e, then --cm-hit-dedup (drop hits identical in sequence to a better one) and --cm-max-hits
+        // (keep the N best); either one orders the output by score
+        std::vector<double> hitEvalue(hits.size(), 1.0);
+        std::vector<size_t> order;
+        order.reserve(hits.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (haveEvalue) {
+                hitEvalue[i] = effDbSize * std::exp(-lambda * (hits[i].score - muExtrap));
+                if (hitEvalue[i] > par.evalThr) continue;
+            }
+            order.push_back(i);
+        }
+        if (par.cmHitDedup != 0 || par.cmMaxHits > 0) {
+            std::stable_sort(order.begin(), order.end(),
+                             [&hits](size_t a, size_t b) { return hits[a].score > hits[b].score; });
+            if (par.cmHitDedup != 0) {
+                std::unordered_set<std::string> seenSeq;
+                std::vector<size_t> unique;
+                unique.reserve(order.size());
+                for (size_t i : order) {
+                    const std::string key = std::to_string(hits[i].seqHash) + ":" + std::to_string(hits[i].seqLen);
+                    if (seenSeq.insert(key).second) unique.push_back(i);
+                }
+                order.swap(unique);
+            }
+            if (par.cmMaxHits > 0 && order.size() > static_cast<size_t>(par.cmMaxHits)) {
+                order.resize(static_cast<size_t>(par.cmMaxHits));
             }
         }
 
         char buffer[1024 + 32768 * 4];
         resultWriter.writeStart(0);
-        for (size_t i = 0; i < hits.size(); ++i) {
-            const InfHit &h = hits[i];
-            double evalue = 1.0;
-            if (expInfo != NULL) {
-                evalue = effDbSize * std::exp(-expInfo->lambda * (h.score - expInfo->mu_extrap));
-                if (evalue > par.evalThr) continue;
-            }
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            const InfHit &h = hits[order[oi]];
+            const double evalue = hitEvalue[order[oi]];
             int dbStartOut = std::max(0, h.start1 - 1);
             int dbEndOut = std::max(0, h.end1 - 1);
             const unsigned int qLen = (modelLen > 0)
@@ -715,6 +798,7 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
 
 int cmscan(int argc, const char **argv, const Command &command) {
     LocalParameters &par = LocalParameters::getLocalInstance();
+    par.evalThr = 0.01;  // rMSA cmsearch cutoff
     par.parseParameters(argc, argv, command, true, 0, MMseqsParameter::COMMAND_ALIGN);
 
     cmInfernalGlobalInit();
@@ -799,8 +883,21 @@ int cmscan(int argc, const char **argv, const Command &command) {
             Debug(Debug::WARNING) << "cmscan: could not load model key " << ref.key << ", skipping\n";
             continue;
         }
-        if (model.cm->flags & CMH_EXPTAIL_STATS) nCalibrated++;
-        processQueryModel(par, model, ref.key, seqDbr, resultReader, resultWriter,
+        const OneModeCal oneModeCal = parseOneModeCal(cmText);
+        const int expMode = (par.cmLocal != 0) ? (useInside ? EXP_CM_LI : EXP_CM_LC)
+                                               : (useInside ? EXP_CM_GI : EXP_CM_GC);
+        if (model.cm->flags & CMH_EXPTAIL_STATS) {
+            nCalibrated++;
+        } else if (oneModeCal.valid) {
+            if (oneModeCal.mode == expMode) {
+                nCalibrated++;
+            } else {
+                Debug(Debug::WARNING) << "cmsearch: model key " << ref.key << " has a one-mode calibration for another "
+                                      << "mode than searched (cmbuild --cm-calibrate 3 is glocal Inside: --cm-local 0 "
+                                      << "--cm-mode 1); E = 1\n";
+            }
+        }
+        processQueryModel(par, model, oneModeCal, ref.key, seqDbr, resultReader, resultWriter,
                           subMat, nucMat, seqDecodeType, seqGpuDb, decodeSeqDinuc, nThreads);
         freeModel(model);
     }

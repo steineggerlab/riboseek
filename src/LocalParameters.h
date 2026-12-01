@@ -37,6 +37,12 @@ public:
     float cmCalibrateLen;
     float cmbuildMinRowCov;
     int cmbuildSsMode;
+    int cmbuildFirstIteration;
+    int cmbuildMaxSeeds;
+    int cmbuildFilterLadder;
+    int cmZMode;
+    int cmHitDedup;
+    int cmMaxHits;
     std::string rscapeBin;
     std::string rscapeArgs;
     std::string targetSplitDb;
@@ -57,6 +63,12 @@ public:
     PARAMETER(PARAM_CM_CALIBRATE_LEN)
     PARAMETER(PARAM_CMBUILD_MIN_ROW_COV)
     PARAMETER(PARAM_CMBUILD_SS_MODE)
+    PARAMETER(PARAM_CMBUILD_FIRST_ITERATION)
+    PARAMETER(PARAM_CMBUILD_MAX_SEEDS)
+    PARAMETER(PARAM_CMBUILD_FILTER_LADDER)
+    PARAMETER(PARAM_CM_Z_MODE)
+    PARAMETER(PARAM_CM_HIT_DEDUP)
+    PARAMETER(PARAM_CM_MAX_HITS)
     PARAMETER(PARAM_RSCAPE_BIN)
     PARAMETER(PARAM_RSCAPE_ARGS)
     PARAMETER(PARAM_TARGET_SPLIT_DB)

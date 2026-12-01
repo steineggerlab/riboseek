@@ -72,9 +72,12 @@ std::vector<Command> riboseekCommands = {
     {"cmsearch", cmsearch, &localPar.cmscan, COMMAND_ALIGNMENT,
             "CM search with in-tree CYK/Inside dynamic programming",
             "riboseek cmsearch queryCMDB targetDB resultDB alignmentDB\n"
-            "CMs calibrated with Infernal cmcalibrate get Infernal E-values (-e applies) with the database\n"
-            "size Z = residues rescanned for that query (its windows, per strand scanned), as rMSA;\n"
-            "--db-size N sets Z = 2N instead (whole database). Uncalibrated CMs report E = 1.\n",
+            "CMs calibrated with Infernal cmcalibrate (cmbuild --cm-calibrate 1/2, or 3 for the default glocal\n"
+            "Inside mode only) get Infernal E-values (-e applies) with the database size Z = residues rescanned\n"
+            "for that query (its windows, per strand scanned), as rMSA; --cm-z-mode 1 uses the full candidate\n"
+            "targets, --db-size N sets Z = 2N (whole database). Uncalibrated CMs report E = 1.\n"
+            "Defaults give rMSA's hit list: -e 0.01 --cm-hit-dedup 1 --cm-max-hits 65535.\n"
+            "Old behaviour (all hits, target order): -e inf --cm-hit-dedup 0 --cm-max-hits 0\n",
             "Martin Steinegger <martin.steinegger@snu.ac.kr>",
             "<i:queryCMDB> <i:targetDB> <i:resultDB> <o:alignmentDB>",
             CITATION_MMSEQS2, {{"queryCMDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::genericDb },
@@ -103,6 +106,11 @@ std::vector<Command> riboseekCommands = {
             "Build CMs from search results or from an MSA DB",
             "riboseek cmbuild queryDB targetDB resultDB outputCMDB\n"
             "targetDB and resultDB may be comma-separated lists of equal length.\n"
+            "Default seed (rMSA-like): iteration-1 hits of a multi-iteration search with E <= 0.1, the 65,535\n"
+            "best by score, filtered --max-seq-id 0.99 --cov 0.5 --diff 0 (0.9 above 5,000 rows).\n"
+            "Add --cm-calibrate 3 so cmsearch reports E-values.\n"
+            "Old behaviour (all hits as seed, no filter): --cmbuild-first-iteration 0 --cmlite-msa-eval inf\n"
+            "  --cmbuild-max-seeds 0 --filter-msa 0 --diff 128\n"
             "riboseek cmbuild msaDB outputCMDB\n"
             "msaDB entries: Stockholm (convertmsa), aligned FASTA or A3M (result2msa --msa-format-mode 2-6);\n"
             "the first row is the reference row.\n"

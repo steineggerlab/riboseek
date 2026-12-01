@@ -75,7 +75,7 @@ rs_search_block(WORKER_INFO *info, char *errbuf, ESL_SQ_BLOCK *sq_block)
 }
 
 int
-riboseek_cmcalibrate(const char *cmtext, size_t len, double L_mb, int use_random,
+riboseek_cmcalibrate(const char *cmtext, size_t len, double L_mb, int use_random, int only_mode,
                      char **ret_text, size_t *ret_len, char *out_errbuf)
 {
   int            status   = eslOK;
@@ -147,9 +147,11 @@ riboseek_cmcalibrate(const char *cmtext, size_t len, double L_mb, int use_random
   info.cutoff = cfg.sc_cutoff;
   info.ipart  = -1;
   info.npart  = -1;
+  if (only_mode >= EXP_NMODES) { status = eslEINVAL; snprintf(errbuf, sizeof(errbuf), "invalid calibration mode %d", only_mode); goto CLEANUP; }
   for (exp_mode = 0; exp_mode < EXP_NMODES; exp_mode++) {
+    if (only_mode >= 0 && exp_mode != only_mode) continue;
     /* glocal modes first; switch to the local configuration once, as serial_master() does */
-    if (exp_mode > 0 && (! ExpModeIsLocal(exp_mode-1)) && ExpModeIsLocal(exp_mode)) {
+    if (nc_cm != NULL && ExpModeIsLocal(exp_mode)) {
       FreeCM(cm);
       cm = nc_cm;
       nc_cm = NULL;
@@ -166,10 +168,14 @@ riboseek_cmcalibrate(const char *cmtext, size_t len, double L_mb, int use_random
     SetExpInfo(expA[exp_mode], lambda, mu, (double) (cfg.L * cfg.N), nrandhits, tailp);
   }
 
-  /* ECM lines formatted as cm_file_WriteASCII() writes them */
+  /* ECM lines formatted as cm_file_WriteASCII() writes them; with only_mode, one COM line instead
+   * (Infernal rejects a CM with only some ECM lines, and a COM line keeps the CM uncalibrated for searches) */
   for (i = 0; i < 4; i++) {
     const ExpInfo_t *e = expA[order[i]];
-    snprintf(ecm[i], sizeof(ecm[i]), "%s    %.5f  %10.5f  %10.5f  %10ld  %10d  %.6f\n",
+    ecm[i][0] = '\0';
+    if (only_mode >= 0 && order[i] != only_mode) continue;
+    snprintf(ecm[i], sizeof(ecm[i]), "%s%s    %.5f  %10.5f  %10.5f  %10ld  %10d  %.6f\n",
+             (only_mode >= 0) ? "COM    [riboseek one-mode calibration] " : "",
              tags[i], e->lambda, e->mu_extrap, e->mu_orig, (long) (e->dbsize + 0.5), e->nrandhits, e->tailp);
     ecmlen += (int) strlen(ecm[i]);
   }
