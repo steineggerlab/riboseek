@@ -514,11 +514,31 @@ static InfModel makeModelFromCM(CM_t *cm, bool useInside, int alignOpts, bool al
     return m;
 }
 
+// Number of candidate targets processQueryModel will scan for this query: distinct target keys
+// (first record per target), counted the same way. Sizes the progress bar.
+static size_t countCandidateTargets(DBReader<unsigned int> &resultReader, unsigned int queryKey) {
+    const size_t rid = resultReader.getId(queryKey);
+    if (rid == UINT_MAX) return 0;
+    std::unordered_set<unsigned int> seen;
+    char *data = resultReader.getData(rid, 0);
+    while (data != NULL && *data != '\0') {
+        while (*data == ' ' || *data == '\t') { ++data; }
+        char *endptr = NULL;
+        const unsigned long k = std::strtoul(data, &endptr, 10);
+        if (endptr != data && k <= static_cast<unsigned long>(UINT_MAX)) {
+            seen.insert(static_cast<unsigned int>(k));
+        }
+        data = Util::skipLine(data);
+    }
+    return seen.size();
+}
+
 static void processQueryModel(LocalParameters &par, const InfModel &model,
                               const OneModeCal &oneModeCal, unsigned int queryKey,
                               DBReader<unsigned int> &seqDbr, DBReader<unsigned int> &resultReader,
                               DBWriter &resultWriter, BaseMatrix &subMat, NucleotideMatrix &nucMat,
-                              int seqDecodeType, bool seqGpuDb, bool decodeSeqDinuc, size_t nThreads) {
+                              int seqDecodeType, bool seqGpuDb, bool decodeSeqDinuc, size_t nThreads,
+                              Debug::Progress &progress) {
     (void) nucMat;
         const unsigned int modelLen = static_cast<unsigned int>(std::max(0, model.clen));
         const int W = model.cm->W;   // CM max hit length (Infernal band setup)
@@ -611,6 +631,7 @@ static void processQueryModel(LocalParameters &par, const InfModel &model,
             } else {
 #pragma omp for schedule(dynamic, 1) nowait
                 for (long ci = 0; ci < static_cast<long>(cands.size()); ++ci) {
+                    progress.updateProgress();
                     const Cand &cand = cands[static_cast<size_t>(ci)];
                     const size_t tId = seqDbr.getId(cand.tKey);
                     if (tId == UINT_MAX) continue;
@@ -855,6 +876,19 @@ int cmscan(int argc, const char **argv, const Command &command) {
                           Parameters::DBTYPE_ALIGNMENT_RES);
     resultWriter.open();
 
+    // progress bar over all candidate targets of all models (one tick per scanned target)
+    std::vector<size_t> candCount(queryRefs.size(), 0);
+    size_t totalCands = 0;
+    for (size_t qi = 0; qi < queryRefs.size(); ++qi) {
+        candCount[qi] = countCandidateTargets(resultReader, queryRefs[qi].key);
+        totalCands += candCount[qi];
+    }
+    Debug(Debug::INFO) << "cmsearch: scanning " << totalCands << " candidate targets for "
+                       << queryRefs.size() << " model(s)\n";
+    Debug::Progress progress(totalCands);
+    // a model that is skipped still advances the bar by its candidates
+    auto skipProgress = [&](size_t qi) { for (size_t c = 0; c < candCount[qi]; ++c) progress.updateProgress(); };
+
     size_t nCalibrated = 0;
     for (size_t qi = 0; qi < queryRefs.size(); ++qi) {
         const QueryModelRef &ref = queryRefs[qi];
@@ -868,6 +902,7 @@ int cmscan(int argc, const char **argv, const Command &command) {
         } else if (haveSingle) {
             cmText = singleCmText;
         } else {
+            skipProgress(qi);
             continue;
         }
 
@@ -881,6 +916,7 @@ int cmscan(int argc, const char **argv, const Command &command) {
         );
         if (!model.valid) {
             Debug(Debug::WARNING) << "cmscan: could not load model key " << ref.key << ", skipping\n";
+            skipProgress(qi);
             continue;
         }
         const OneModeCal oneModeCal = parseOneModeCal(cmText);
@@ -898,7 +934,7 @@ int cmscan(int argc, const char **argv, const Command &command) {
             }
         }
         processQueryModel(par, model, oneModeCal, ref.key, seqDbr, resultReader, resultWriter,
-                          subMat, nucMat, seqDecodeType, seqGpuDb, decodeSeqDinuc, nThreads);
+                          subMat, nucMat, seqDecodeType, seqGpuDb, decodeSeqDinuc, nThreads, progress);
         freeModel(model);
     }
 
