@@ -77,12 +77,14 @@ LocalParameters::LocalParameters() : Parameters(),
     PARAM_CMBUILD_FIRST_ITERATION(PARAM_CMBUILD_FIRST_ITERATION_ID, "--cmbuild-first-iteration", "cmbuild seed from first iteration",
         "Hits used as the cmbuild seed:\n0: all hits in resultDB\n"
         "1: only the first block of each result list, i.e. the iteration-1 hits of a multi-iteration search\n"
-        "   (rows before the first E-value decrease). Later iterations can teach the CM their alignment drift",
+        "   (rows before the first E-value decrease). Later iterations can teach the CM their alignment drift\n"
+        "2: as 1, but with comma-separated target/result lists only the first pair's iteration-1 hits seed the CM\n"
+        "   (cmsearch still gets every row of every pair through <outputCMDB>_result_merged); one pair: same as 1",
         typeid(int), (void *) &cmbuildFirstIteration,
-        "^[0-1]$", MMseqsParameter::COMMAND_PROFILE),
+        "^[0-2]$", MMseqsParameter::COMMAND_PROFILE),
     PARAM_CMBUILD_MAX_SEEDS(PARAM_CMBUILD_MAX_SEEDS_ID, "--cmbuild-max-seeds", "cmbuild maximum seed hits",
         "Use only the N best-scoring seed hits per query (after --cmlite-msa-eval and --cmbuild-first-iteration;\n"
-        "rMSA reads 65535). 0: all. With this or --cmbuild-first-iteration 1 the seed rows are ordered by score",
+        "rMSA reads 65535). 0: all. With this or --cmbuild-first-iteration 1/2 the seed rows are ordered by score",
         typeid(int), (void *) &cmbuildMaxSeeds,
         "^[0-9]+$", MMseqsParameter::COMMAND_PROFILE),
     PARAM_CMBUILD_FILTER_LADDER(PARAM_CMBUILD_FILTER_LADDER_ID, "--cmbuild-filter-ladder", "cmbuild MSA filter ladder",

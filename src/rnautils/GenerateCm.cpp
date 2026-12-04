@@ -203,8 +203,10 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                                const std::vector<std::string> &resultDbs,
                                const std::string &mergedTargetDb,
                                const std::string &mergedResultDb,
+                               const std::string &mergedSeedDb,
                                int threads,
                                bool firstIterationOnly,
+                               bool seedFromFirstDbOnly,
                                std::string &error) {
     if (targetDbs.empty() || targetDbs.size() != resultDbs.size()) {
         error = "target/result DB list sizes do not match";
@@ -388,16 +390,26 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
         }
         headerWriter.close(true);
 
+        // mergedResultDb gets EVERY row of every result DB (DB order, keys remapped): it is the candidate
+        // list that cmsearch and result2msa read. With --cmbuild-first-iteration the seed rows go to the
+        // separate mergedSeedDb: each result DB is cut at its own first E-value decrease (start of its
+        // iteration 2) and the kept rows of all DBs are sorted by E-value into one iteration-1 block.
+        // (Cutting the plain concatenation would stop at the end of the first DB. Writing only the seed
+        // rows as mergedResultDb made cmsearch scan iteration-1 candidates only.)
+        // seedFromFirstDbOnly (--cmbuild-first-iteration 2): only the first result DB contributes seed rows.
         DBWriter resultWriter(mergedResultDb.c_str(), (mergedResultDb + ".index").c_str(),
                               1, 0, Parameters::DBTYPE_ALIGNMENT_RES);
         resultWriter.open();
+        DBWriter *seedWriter = NULL;
+        if (firstIterationOnly) {
+            seedWriter = new DBWriter(mergedSeedDb.c_str(), (mergedSeedDb + ".index").c_str(),
+                                      1, 0, Parameters::DBTYPE_ALIGNMENT_RES);
+            seedWriter->open();
+        }
         for (size_t qi = 0; qi < qDbr.getSize(); ++qi) {
             const unsigned int queryKey = qDbr.getDbKey(qi);
-            // (E-value, remapped line); with --cmbuild-first-iteration each result DB is cut at its own
-            // first E-value decrease (start of its iteration 2) and the kept rows of all DBs are then
-            // sorted by E-value, so the merged list is one iteration-1 block. Cutting the plain
-            // concatenation instead would stop at the end of the first DB and drop every later DB.
-            std::vector<std::pair<double, std::string> > lines;
+            std::string all;
+            std::vector<std::pair<double, std::string> > lines;  // seed rows (E-value, remapped line)
             for (size_t ri = 0; ri < rReaders.size(); ++ri) {
                 DBReader<unsigned int> &rDbr = *rReaders[ri];
                 const size_t rid = rDbr.getId(queryKey);
@@ -409,6 +421,7 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                 size_t pos = 0;
                 const size_t usable = (blockLen == 0 ? 0 : blockLen - 1);
                 double prevEval = -1.0;
+                bool inFirstIteration = true;
                 while (pos < usable) {
                     const size_t lineStart = pos;
                     while (pos < usable && block[pos] != '\n') {
@@ -439,9 +452,12 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                         }
                         if (tabs == 3) ev = std::strtod(block + f, NULL);
                     }
-                    if (firstIterationOnly) {
-                        if (prevEval >= 0.0 && ev < prevEval) break;
-                        prevEval = ev;
+                    if (firstIterationOnly && inFirstIteration) {
+                        if (prevEval >= 0.0 && ev < prevEval) {
+                            inFirstIteration = false;
+                        } else {
+                            prevEval = ev;
+                        }
                     }
                     const unsigned int oldKey = static_cast<unsigned int>(
                         std::strtoul(block + lineStart, NULL, 10));
@@ -452,22 +468,30 @@ static bool mergeCmbuildInputs(const std::string &queryDb,
                     std::string line = SSTR(it->second);
                     line.append(block + tabPos, lineEnd - tabPos);
                     line.push_back('\n');
-                    lines.push_back(std::make_pair(ev, line));
+                    all.append(line);
+                    if (firstIterationOnly && inFirstIteration && (!seedFromFirstDbOnly || ri == 0)) {
+                        lines.push_back(std::make_pair(ev, line));
+                    }
                 }
             }
-            if (firstIterationOnly) {
+            resultWriter.writeData(all.c_str(), all.size(), queryKey, 0, true, true);
+            if (seedWriter != NULL) {
                 std::stable_sort(lines.begin(), lines.end(),
                                  [](const std::pair<double, std::string> &a, const std::pair<double, std::string> &b) {
                                      return a.first < b.first;
                                  });
+                std::string out;
+                for (size_t li = 0; li < lines.size(); ++li) {
+                    out.append(lines[li].second);
+                }
+                seedWriter->writeData(out.c_str(), out.size(), queryKey, 0, true, true);
             }
-            std::string out;
-            for (size_t li = 0; li < lines.size(); ++li) {
-                out.append(lines[li].second);
-            }
-            resultWriter.writeData(out.c_str(), out.size(), queryKey, 0, true, true);
         }
         resultWriter.close(true);
+        if (seedWriter != NULL) {
+            seedWriter->close(true);
+            delete seedWriter;
+        }
     cleanupReaders();
 #undef CMBUILD_MERGE_FAIL
     return true;
@@ -1285,23 +1309,33 @@ int cmbuild(int argc, const char **argv, const Command &command) {
     if (useMergedInputs) {
         const std::string mergedTargetDb = par.db4 + "_target_merged";
         const std::string mergedResultDb = par.db4 + "_result_merged";
+        const std::string mergedSeedDb = par.db4 + "_seed_merged";
+        const bool firstIterationSeed = (par.cmbuildFirstIteration != 0);
         removeDbFiles(mergedTargetDb);
         removeDbFiles(mergedResultDb);
+        removeDbFiles(mergedSeedDb);
         std::string mergeErr;
         Debug(Debug::INFO) << "cmbuild: merging " << targetDbList.size()
                            << " target/result DB pairs next to output CM DB\n";
         if (!mergeCmbuildInputs(par.db1, targetDbList, resultDbList,
-                                mergedTargetDb, mergedResultDb,
-                                par.threads, par.cmbuildFirstIteration != 0, mergeErr)) {
+                                mergedTargetDb, mergedResultDb, mergedSeedDb,
+                                par.threads, firstIterationSeed, par.cmbuildFirstIteration == 2, mergeErr)) {
             Debug(Debug::ERROR) << "cmbuild: failed to merge multi-DB input: " << mergeErr << "\n";
             return EXIT_FAILURE;
         }
         par.db2 = mergedTargetDb;
         par.db2Index = mergedTargetDb + ".index";
-        par.db3 = mergedResultDb;
-        par.db3Index = mergedResultDb + ".index";
-        Debug(Debug::INFO) << "cmbuild: merged target DB: " << par.db2 << "\n";
-        Debug(Debug::INFO) << "cmbuild: merged result DB: " << par.db3 << "\n";
+        // the seed is read from the iteration-1 DB; cmsearch/result2msa take the full mergedResultDb
+        par.db3 = firstIterationSeed ? mergedSeedDb : mergedResultDb;
+        par.db3Index = par.db3 + ".index";
+        Debug(Debug::INFO) << "cmbuild: merged target DB: " << mergedTargetDb << "\n";
+        Debug(Debug::INFO) << "cmbuild: merged result DB (all rows; pass to cmsearch/result2msa): "
+                           << mergedResultDb << "\n";
+        if (firstIterationSeed) {
+            Debug(Debug::INFO) << "cmbuild: merged seed DB (iteration-1 rows"
+                               << (par.cmbuildFirstIteration == 2 ? " of the first target/result pair only" : "")
+                               << "): " << mergedSeedDb << "\n";
+        }
     }
 
     DBReader<unsigned int> qDbr(par.db1.c_str(), par.db1Index.c_str(), par.threads,

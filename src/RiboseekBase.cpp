@@ -105,7 +105,10 @@ std::vector<Command> riboseekCommands = {
     {"cmbuild", cmbuild, &localPar.cmbuild, COMMAND_PROFILE,
             "Build CMs from search results or from an MSA DB",
             "riboseek cmbuild queryDB targetDB resultDB outputCMDB\n"
-            "targetDB and resultDB may be comma-separated lists of equal length.\n"
+            "targetDB and resultDB may be comma-separated lists of equal length. cmbuild then writes\n"
+            "<outputCMDB>_target_merged and <outputCMDB>_result_merged (all rows, keys renumbered); pass these\n"
+            "to cmsearch and result2msa. The iteration-1 seed rows go to <outputCMDB>_seed_merged\n"
+            "(--cmbuild-first-iteration 2: from the first target/result pair only).\n"
             "Default seed (rMSA-like): iteration-1 hits of a multi-iteration search with E <= 0.1, the 65,535\n"
             "best by score, filtered --max-seq-id 0.99 --cov 0.5 --diff 0 (0.9 above 5,000 rows).\n"
             "Add --cm-calibrate 3 so cmsearch reports E-values.\n"
