@@ -28,6 +28,7 @@ public:
     int cmAlign;
     int cmAlignBanded;
     int cmLocal;
+    int swipe;           // rnaalign forward pass: 0 striped, 1 SWIPE
     std::string dbSize;  // string: the parser reads size_t options with atoi, which wraps above 2^32
     double cmliteMsaEvalThr;
     double cmbuildEre;
@@ -55,6 +56,7 @@ public:
     PARAMETER(PARAM_CM_ALIGN_BANDED)
     PARAMETER(PARAM_CM_LOCAL)
     PARAMETER(PARAM_DB_SIZE)
+    PARAMETER(PARAM_SWIPE)
     PARAMETER(PARAM_CMLITE_MSA_EVAL)
     PARAMETER(PARAM_CMBUILD_ERE)
     PARAMETER(PARAM_CMBUILD_SYMFRAC)

@@ -223,7 +223,7 @@ public:
                         const double filters,
                         RnaEvalueComputation * filterd,
                         const int covMode, const float covThr, const float correlationScoreWeight,
-                        const int32_t maskLen, const bool reverse=false);
+                        const int32_t maskLen, const bool reverse=false, const s_align *pre = NULL);
 
 
     /*!	@function computed ungapped alignment score
@@ -256,6 +256,13 @@ public:
    mat is the pointer to the array {2, -2, -2, -2, -2, 2, -2, -2, -2, -2, 2, -2, -2, -2, -2, 2}
    */
     void ssw_init(const Sequence *q, const int8_t *mat, const BaseMatrix *m);
+
+    // SWIPE forward pass: score, target end and query end of the best local alignment of the query set by
+    // ssw_init against n targets, computed several targets per SIMD register. out[i] holds what
+    // alignScoreEndPos returns for target i (score2/ref_end2, which nothing reads, are left at 0/-1) and can be
+    // handed to ssw_align as its precomputed forward pass.
+    void swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                      uint8_t gapOpen, uint8_t gapExtend, s_align *out);
 
     static char cigar_int_to_op (uint32_t cigar_int);
 
@@ -332,7 +339,7 @@ private:
                         const double filters,
                         RnaEvalueComputation * filterd,
                         const int covMode, const float covThr, const float correlationScoreWeight,
-                        const int32_t maskLen, const bool reverse=false);
+                        const int32_t maskLen, const bool reverse=false, const s_align *pre = NULL);
 
     /* Striped Smith-Waterman
      Record the highest score of each reference position.

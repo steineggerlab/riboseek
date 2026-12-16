@@ -275,6 +275,13 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
     size_t alignmentsNum = 0;
     size_t totalPassedNum = 0;
+    // --swipe: forward pass (score and end positions) of a block of hits with the SWIPE kernel, several targets per
+    // SIMD register, handed to getSWResult, which then skips its own striped forward pass.
+    // 0 off (striped, one target at a time), 1 on
+    const int swipeMode = par.swipe;
+    // hits and residues of one block (cache-sized)
+    const size_t preMaxHits = 4096;
+    const size_t preMaxRes = (size_t) 8 << 20;
 
     for (size_t i = 0; i < iterations; i++) {
         size_t start = (i * flushSize);
@@ -315,6 +322,15 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
             const char *words[10];
 
+            // --swipe: targets of the current block of hits and their forward pass results
+            Sequence preSeq(maxSeqLen, targetSeqType, &subMat, 0, false, compBiasCorrection);
+            std::vector<unsigned char> preBuf;
+            std::vector<size_t> preOff;
+            std::vector<int32_t> preLen;
+            std::vector<int> preSlot;
+            std::vector<const unsigned char *> prePtr;
+            std::vector<s_align> preOut;
+
 #pragma omp for schedule(dynamic, 5) reduction(+: alignmentsNum, totalPassedNum)
             for (size_t id = start; id < (start + bucketSize); id++) {
                 progress.updateProgress();
@@ -343,7 +359,47 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
                 size_t passedNum = 0;
                 unsigned int rejected = 0;
+                size_t preIdx = 0;
+                preSlot.clear();
                 while (*data != '\0' && passedNum < maxAccept && rejected < maxReject) {
+                    if (swipeMode != 0 && preIdx == preSlot.size()) {
+                        // forward pass of the next block of hits
+                        preIdx = 0;
+                        preSlot.clear(); preBuf.clear(); preOff.clear(); preLen.clear();
+                        char *scan = data;
+                        while (*scan != '\0' && preSlot.size() < preMaxHits && preBuf.size() < preMaxRes) {
+                            Util::parseKey(scan, buffer);
+                            const unsigned int preKey = (unsigned int)strtoul(buffer, NULL, 10);
+                            scan = Util::skipLine(scan);
+                            int slot = -1;
+                            const size_t preId = tdbr->getId(preKey);
+                            char *preData = tdbr->getData(preId, thread_idx);
+                            if (preData != NULL) {
+                                preSeq.mapSequence(preId, preKey, preData, tdbr->getSeqLen(preId));
+                                if (reverse) {
+                                    dinucEncodeReverse(&preSeq);
+                                }
+                                const bool preIdentity = (queryDbKey == preKey && (includeIdentity || sameQTDB));
+                                if (preIdentity == false && preSeq.L > 0
+                                    && Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(preSeq.L))) {
+                                    slot = static_cast<int>(preOff.size());
+                                    preOff.push_back(preBuf.size());
+                                    preLen.push_back(preSeq.L);
+                                    preBuf.insert(preBuf.end(), preSeq.numSequence, preSeq.numSequence + preSeq.L);
+                                }
+                            }
+                            preSlot.push_back(slot);
+                        }
+                        prePtr.resize(preOff.size());
+                        for (size_t pi = 0; pi < preOff.size(); ++pi) {
+                            prePtr[pi] = preBuf.data() + preOff[pi];
+                        }
+                        preOut.resize(preOff.size());
+                        if (preOff.empty() == false) {
+                            matcher.swipeForward(prePtr.data(), preLen.data(), preOff.size(), preOut.data());
+                        }
+                    }
+                    const int mySlot = (swipeMode != 0) ? preSlot[preIdx++] : -1;
                     Util::parseKey(data, buffer);
                     const unsigned int dbKey = (unsigned int)strtoul(buffer, NULL, 10);
                     size_t elements = Util::getWordsOfLine(data, words, 10);
@@ -376,9 +432,10 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
                     const bool isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
 
+                    const s_align *pre = (mySlot >= 0 && isIdentity == false) ? &preOut[mySlot] : NULL;
                     RnaMatcher::result_t res = matcher.getSWResult(&dbSeq, static_cast<int>(diagonal), isReverse,
                                                                     covMode, covThr, evalThr, swMode, seqIdMode,
-                                                                    isIdentity, false, reverse);
+                                                                    isIdentity, false, reverse, pre);
                     alignmentsNum++;
 
                     if (isIdentity) {

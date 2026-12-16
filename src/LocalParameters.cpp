@@ -31,6 +31,12 @@ LocalParameters::LocalParameters() : Parameters(),
         "1: local (partial model matches via local begins/ends; better for fragmentary/divergent hits)",
         typeid(int), (void *) &cmLocal,
         "^[0-1]$", MMseqsParameter::COMMAND_ALIGN),
+    PARAM_SWIPE(PARAM_SWIPE_ID, "--swipe", "SWIPE Smith-Waterman",
+        "Forward pass (score and end positions) of the gapped alignment\n"
+        "0: striped kernel, one target at a time\n"
+        "1: SWIPE kernel, several targets per SIMD register (same results)",
+        typeid(int), (void *) &swipe,
+        "^[0-1]$", MMseqsParameter::COMMAND_ALIGN),
     PARAM_DB_SIZE(PARAM_DB_SIZE_ID, "--db-size", "Database size",
         "Effective database size (0: use actual size)",
         typeid(std::string), (void *) &dbSize,
@@ -138,6 +144,7 @@ LocalParameters::LocalParameters() : Parameters(),
     cmAlignBanded = 1;
     cmLocal = 0;        // config: glocal (current shipped default)
     dbSize = "0";
+    swipe = 1;
     cmliteMsaEvalThr = 0.1;       // cmbuild seed: iteration-1 hits with E <= 0.1 (rMSA-equivalent on large DBs)
     cmbuildEre = -1.0;      // <0 => Infernal default target rel-entropy
     cmbuildSymfrac = -1.0;  // <0 => keep all columns (current default)
@@ -185,6 +192,7 @@ LocalParameters::LocalParameters() : Parameters(),
 
     rnaalign = align;
     rnaalign.push_back(&PARAM_DB_SIZE);
+    rnaalign.push_back(&PARAM_SWIPE);
     rnaalign.push_back(&PARAM_STRAND);
 
     rnagcstat.push_back(&PARAM_THREADS);
@@ -233,6 +241,8 @@ LocalParameters::LocalParameters() : Parameters(),
     offsetalignment.push_back(&PARAM_DB_SIZE);
     searchworkflow.push_back(&PARAM_TARGET_SPLIT_DB);
     searchworkflow.push_back(&PARAM_DB_SIZE);
+    searchworkflow.push_back(&PARAM_SWIPE);
     // easy-search was built from searchworkflow before the line above; it hands set options on to search
     easysearchworkflow.push_back(&PARAM_DB_SIZE);
+    easysearchworkflow.push_back(&PARAM_SWIPE);
 }
