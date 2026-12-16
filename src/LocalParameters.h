@@ -29,6 +29,8 @@ public:
     int cmAlignBanded;
     int cmLocal;
     int swipe;           // rnaalign forward pass: 0 striped, 1 SWIPE
+    int gpuSw;           // rnaalign forward pass on the GPU: 0 off (on the CPU, see swipe), 1 on
+    int gpuSwMem;        // --gpu-sw: MB of GPU memory for target sequences, 0 = all free
     std::string dbSize;  // string: the parser reads size_t options with atoi, which wraps above 2^32
     double cmliteMsaEvalThr;
     double cmbuildEre;
@@ -57,6 +59,8 @@ public:
     PARAMETER(PARAM_CM_LOCAL)
     PARAMETER(PARAM_DB_SIZE)
     PARAMETER(PARAM_SWIPE)
+    PARAMETER(PARAM_GPU_SW)
+    PARAMETER(PARAM_GPU_SW_MEM)
     PARAMETER(PARAM_CMLITE_MSA_EVAL)
     PARAMETER(PARAM_CMBUILD_ERE)
     PARAMETER(PARAM_CMBUILD_SYMFRAC)

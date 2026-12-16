@@ -28,7 +28,7 @@ add_custom_command(
     COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -O2 -I ${MARV_METAL_DIR}
             -c ${MARV_METAL_DIR}/gapless_metal.metal -o ${MARV_METAL_AIR}
     COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${MARV_METAL_AIR} -o ${MARV_METALLIB}
-    DEPENDS ${MARV_METAL_DIR}/gapless_metal.metal ${MARV_METAL_DIR}/marv_metal_shared.h
+    DEPENDS ${MARV_METAL_DIR}/gapless_metal.metal ${MARV_METAL_DIR}/marv_metal_shared.h ${MARV_METAL_DIR}/marv_sw_endpos_core.h
     COMMENT "Compiling Metal kernels")
 
 set(MARV_METALLIB_EMBED ${CMAKE_CURRENT_BINARY_DIR}/marv_metallib_embed.cpp)

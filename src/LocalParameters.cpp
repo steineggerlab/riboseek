@@ -37,6 +37,17 @@ LocalParameters::LocalParameters() : Parameters(),
         "1: SWIPE kernel, several targets per SIMD register (same results)",
         typeid(int), (void *) &swipe,
         "^[0-1]$", MMseqsParameter::COMMAND_ALIGN),
+    PARAM_GPU_SW(PARAM_GPU_SW_ID, "--gpu-sw", "GPU Smith-Waterman",
+        "Forward pass (score and end positions) of the gapped alignment on the GPU (CUDA or Metal build)\n"
+        "0: on the CPU (see --swipe)\n"
+        "1: on the GPU, all hits of a query in one batch",
+        typeid(int), (void *) &gpuSw,
+        "^[0-1]$", MMseqsParameter::COMMAND_ALIGN),
+    PARAM_GPU_SW_MEM(PARAM_GPU_SW_MEM_ID, "--gpu-sw-mem", "GPU Smith-Waterman memory",
+        "GPU memory in MB that --gpu-sw may use for target sequences (0: all free GPU memory).\n"
+        "Hit lists that need more (or more than the free GPU memory) are aligned on the CPU",
+        typeid(int), (void *) &gpuSwMem,
+        "^[0-9]+$", MMseqsParameter::COMMAND_ALIGN),
     PARAM_DB_SIZE(PARAM_DB_SIZE_ID, "--db-size", "Database size",
         "Effective database size (0: use actual size)",
         typeid(std::string), (void *) &dbSize,
@@ -145,6 +156,8 @@ LocalParameters::LocalParameters() : Parameters(),
     cmLocal = 0;        // config: glocal (current shipped default)
     dbSize = "0";
     swipe = 1;
+    gpuSw = 0;
+    gpuSwMem = 0;
     cmliteMsaEvalThr = 0.1;       // cmbuild seed: iteration-1 hits with E <= 0.1 (rMSA-equivalent on large DBs)
     cmbuildEre = -1.0;      // <0 => Infernal default target rel-entropy
     cmbuildSymfrac = -1.0;  // <0 => keep all columns (current default)
@@ -193,6 +206,8 @@ LocalParameters::LocalParameters() : Parameters(),
     rnaalign = align;
     rnaalign.push_back(&PARAM_DB_SIZE);
     rnaalign.push_back(&PARAM_SWIPE);
+    rnaalign.push_back(&PARAM_GPU_SW);
+    rnaalign.push_back(&PARAM_GPU_SW_MEM);
     rnaalign.push_back(&PARAM_STRAND);
 
     rnagcstat.push_back(&PARAM_THREADS);
@@ -242,7 +257,11 @@ LocalParameters::LocalParameters() : Parameters(),
     searchworkflow.push_back(&PARAM_TARGET_SPLIT_DB);
     searchworkflow.push_back(&PARAM_DB_SIZE);
     searchworkflow.push_back(&PARAM_SWIPE);
+    searchworkflow.push_back(&PARAM_GPU_SW);
+    searchworkflow.push_back(&PARAM_GPU_SW_MEM);
     // easy-search was built from searchworkflow before the line above; it hands set options on to search
     easysearchworkflow.push_back(&PARAM_DB_SIZE);
     easysearchworkflow.push_back(&PARAM_SWIPE);
+    easysearchworkflow.push_back(&PARAM_GPU_SW);
+    easysearchworkflow.push_back(&PARAM_GPU_SW_MEM);
 }
