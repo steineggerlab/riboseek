@@ -21,14 +21,17 @@ endif()
 find_program(XXD_EXECUTABLE xxd REQUIRED)
 
 set(MARV_METAL_AIR ${CMAKE_CURRENT_BINARY_DIR}/gapless_metal.air)
+set(MARV_METAL_SW_AIR ${CMAKE_CURRENT_BINARY_DIR}/sw_metal.air)
 # no extension: xxd derives the symbol names marv_metallib / marv_metallib_len
 set(MARV_METALLIB  ${CMAKE_CURRENT_BINARY_DIR}/marv_metallib)
 add_custom_command(
     OUTPUT ${MARV_METALLIB}
     COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -O2 -I ${MARV_METAL_DIR}
             -c ${MARV_METAL_DIR}/gapless_metal.metal -o ${MARV_METAL_AIR}
-    COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${MARV_METAL_AIR} -o ${MARV_METALLIB}
-    DEPENDS ${MARV_METAL_DIR}/gapless_metal.metal ${MARV_METAL_DIR}/marv_metal_shared.h
+    COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -O2 -I ${MARV_METAL_DIR}
+            -c ${MARV_METAL_DIR}/sw_metal.metal -o ${MARV_METAL_SW_AIR}
+    COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${MARV_METAL_AIR} ${MARV_METAL_SW_AIR} -o ${MARV_METALLIB}
+    DEPENDS ${MARV_METAL_DIR}/gapless_metal.metal ${MARV_METAL_DIR}/marv_metal_shared.h ${MARV_METAL_DIR}/sw_metal.metal
     COMMENT "Compiling Metal kernels")
 
 set(MARV_METALLIB_EMBED ${CMAKE_CURRENT_BINARY_DIR}/marv_metallib_embed.cpp)
@@ -76,4 +79,7 @@ if(NOT LIBRARY_ONLY)
     target_link_libraries(test_gapless PRIVATE marv)
     enable_testing()
     add_test(NAME gapless_exactness COMMAND test_gapless)
+    add_executable(test_sw_endpos ${MARV_SRC_DIR}/tests/test_sw_endpos.cpp)
+    target_link_libraries(test_sw_endpos PRIVATE marv)
+    add_test(NAME sw_endpos_exactness COMMAND test_sw_endpos)
 endif()

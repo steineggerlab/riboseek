@@ -231,15 +231,15 @@ s_align RnaSmithWaterman::ssw_align (
         const double  evalueThr,
         RnaEvalueComputation * evaluer,
         const int covMode, const float covThr, const float correlationScoreWeight,
-        const int32_t maskLen, const bool reverse) {
+        const int32_t maskLen, const bool reverse, const s_align *pre) {
     s_align alignment;
     // check if both query and target are profiles
 	if (profile->isProfile) {
         alignment = ssw_align_private<RnaSmithWaterman::PROFILE_SEQ>(db_num_sequence, db_length, backtrace, gap_open,
-                                                                  gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, reverse);
+                                                                  gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, reverse, pre);
     } else {
         alignment = ssw_align_private<RnaSmithWaterman::SEQ_SEQ>(db_num_sequence, db_length, backtrace, gap_open,
-                                                              gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, reverse);
+                                                              gap_extend, alignmentMode, evalueThr, evaluer, covMode, covThr, correlationScoreWeight, maskLen, reverse, pre);
     }
     return alignment;
 }
@@ -256,12 +256,12 @@ s_align RnaSmithWaterman::ssw_align_private (
 	const double  evalueThr,
 	RnaEvalueComputation * evaluer,
 	const int covMode, const float covThr, const float correlationScoreWeight,
-	const int32_t maskLen, const bool reverse) {
+	const int32_t maskLen, const bool reverse, const s_align *pre) {
 
 	int32_t query_length = profile->query_length;
 
-	// find the alignment position
-	s_align align = alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen);
+	// find the alignment position (pre: already done by swipeForward)
+	s_align align = (pre != NULL) ? *pre : alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen);
 
 	// no residue could be aligned
 	if (align.dbEndPos1 == -1) {
@@ -685,9 +685,9 @@ s_align RnaSmithWaterman::alignStartPosBacktrace (
 }
 
 template
-s_align RnaSmithWaterman::ssw_align_private<RnaSmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, RnaEvalueComputation*, const int, const float, const float, const int32_t, const bool);
+s_align RnaSmithWaterman::ssw_align_private<RnaSmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, RnaEvalueComputation*, const int, const float, const float, const int32_t, const bool, const s_align*);
 template
-s_align RnaSmithWaterman::ssw_align_private<RnaSmithWaterman::PROFILE_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, RnaEvalueComputation*, const int, const float, const float, const int32_t, const bool);
+s_align RnaSmithWaterman::ssw_align_private<RnaSmithWaterman::PROFILE_SEQ>(const unsigned char*, int32_t, std::string&, const uint8_t, const uint8_t, const uint8_t, const double, RnaEvalueComputation*, const int, const float, const float, const int32_t, const bool, const s_align*);
 
 template
 s_align RnaSmithWaterman::alignScoreEndPos<RnaSmithWaterman::SEQ_SEQ>(const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t);
@@ -1964,4 +1964,411 @@ int RnaSmithWaterman::ungapped_alignment(const unsigned char *db_sequence, int32
     /* return largest score */
     return score;
 #undef SWAP
+}
+
+#include "RnaSwipeKernel.h"
+#include <algorithm>
+
+void RnaSmithWaterman::swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                                    uint8_t gapOpen, uint8_t gapExtend, s_align *out) {
+    const int32_t qlen = profile->query_length;
+    std::vector<uint32_t> score(n, 0);
+    std::vector<int32_t> dbEnd(n, -1), qEnd(n, qlen - 1);
+    std::vector<int> word(n, 0);
+    std::vector<uint32_t> rest;
+#if RNA_SWIPE_AVAILABLE
+    const int32_t A = profile->alphabetSize;
+    const unsigned int bias = profile->bias;
+    if (A > 32) {
+        for (size_t i = 0; i < n; ++i) {
+            rest.push_back(i);
+        }
+    } else {
+    // score table: tab[i * 32 + a] = score of query position i against target state a, plus bias
+    // (the same values createQueryProfile puts into the striped byte profile)
+    uint8_t *tab = (uint8_t *) mem_align(ALIGN_INT, (size_t) qlen * 32);
+    memset(tab, 0, (size_t) qlen * 32);
+    for (int32_t i = 0; i < qlen; ++i) {
+        for (int32_t a = 0; a < A; ++a) {
+            int v;
+            if (profile->isProfile) {
+                v = profile->mat[a * qlen + i] + bias;
+            } else {
+                v = profile->mat[a * A + profile->query_sequence[i]] + profile->composition_bias[i] + bias;
+            }
+            tab[(size_t) i * 32 + a] = (uint8_t) v;
+        }
+    }
+    const int Kmax = 4;
+    simd_int *work = (simd_int *) mem_align(ALIGN_INT, sizeof(simd_int) * (size_t) qlen * Kmax * 2);
+    // longest targets first: lanes then finish close together and few of them idle at the end
+    std::vector<uint32_t> order(n), over8;
+    for (size_t i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    struct LongerFirst {
+        const int32_t *len;
+        bool operator()(uint32_t a, uint32_t b) const { return len[a] > len[b] || (len[a] == len[b] && a < b); }
+    } longerFirst = {dbLens};
+    std::sort(order.begin(), order.end(), longerFirst);
+    // 4 vectors side by side need a long target list to stay busy, 2 vectors a short one
+    int K = Kmax;
+    while (K > 1 && n < (size_t) rnaswipe::Ops<8>::LANES * (K == 4 ? 32 : 4)) {
+        K /= 2;
+    }
+    if (K == 4) {
+        rnaswipe::run<8, 4>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, order.data(), n, score.data(), dbEnd.data(), qEnd.data(), 255, work, over8);
+    } else if (K == 2) {
+        rnaswipe::run<8, 2>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, order.data(), n, score.data(), dbEnd.data(), qEnd.data(), 255, work, over8);
+    } else {
+        rnaswipe::run<8, 1>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, order.data(), n, score.data(), dbEnd.data(), qEnd.data(), 255, work, over8);
+    }
+    if (over8.empty() == false) {
+        // the striped byte kernel gives up at score + bias >= 255 and the word kernel takes over: same here,
+        // with 16-bit lanes; a score of INT16_MAX or more goes on to the striped kernels (int pass)
+        std::sort(over8.begin(), over8.end(), longerFirst);
+        for (size_t i = 0; i < over8.size(); ++i) {
+            word[over8[i]] = 1;
+        }
+        const unsigned int limit16 = INT16_MAX + bias;
+        K = Kmax;
+        while (K > 1 && over8.size() < (size_t) rnaswipe::Ops<16>::LANES * (K == 4 ? 32 : 4)) {
+            K /= 2;
+        }
+        if (K == 4) {
+            rnaswipe::run<16, 4>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, over8.data(), over8.size(), score.data(), dbEnd.data(), qEnd.data(), limit16, work, rest);
+        } else if (K == 2) {
+            rnaswipe::run<16, 2>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, over8.data(), over8.size(), score.data(), dbEnd.data(), qEnd.data(), limit16, work, rest);
+        } else {
+            rnaswipe::run<16, 1>(tab, qlen, bias, gapOpen, gapExtend, dbSeqs, dbLens, over8.data(), over8.size(), score.data(), dbEnd.data(), qEnd.data(), limit16, work, rest);
+        }
+    }
+    free(work);
+    free(tab);
+    }
+#else
+    for (size_t i = 0; i < n; ++i) {
+        rest.push_back(i);
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        s_align &r = out[i];
+        r.dbStartPos1 = -1;
+        r.qStartPos1 = -1;
+        r.cigar = 0;
+        r.cigarLen = 0;
+        r.word = word[i];
+        r.score1 = score[i];
+        r.dbEndPos1 = dbEnd[i];
+        r.qEndPos1 = qEnd[i];
+        r.score2 = 0;
+        r.ref_end2 = -1;
+    }
+    // not handled by the SWIPE kernels (score of INT16_MAX or more, alphabet over 32 states, AVX-512 build): striped
+    for (size_t i = 0; i < rest.size(); ++i) {
+        const uint32_t t = rest[i];
+        out[t] = profile->isProfile ? alignScoreEndPos<PROFILE_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0)
+                                    : alignScoreEndPos<SEQ_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0);
+    }
+}
+
+#if defined(HAVE_CUDA)
+#include "marv.h"
+#include <mutex>
+static std::mutex rnaGpuForwardMutex;
+static Marv *rnaNewMarv(size_t n, int alphabetSize);
+static bool rnaGpuFits(size_t n, size_t total);
+#endif
+
+bool RnaSmithWaterman::gpuForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                                  uint8_t gapOpen, uint8_t gapExtend, s_align *out) {
+#if defined(HAVE_CUDA)
+    const int32_t qlen = profile->query_length;
+    const int32_t A = profile->alphabetSize;
+    const int bias = profile->bias;
+    // PSSM as libmarv reads it: pssm[a * qlen + i] = score of query position i against target state a
+    std::vector<int8_t> pssm((size_t) A * qlen);
+    for (int32_t a = 0; a < A; ++a) {
+        for (int32_t i = 0; i < qlen; ++i) {
+            int v;
+            if (profile->isProfile) {
+                v = profile->mat[a * qlen + i];
+            } else {
+                v = profile->mat[a * A + profile->query_sequence[i]] + profile->composition_bias[i];
+            }
+            pssm[(size_t) a * qlen + i] = (int8_t) v;
+        }
+    }
+    // libmarv database layout: targets by increasing length, each padded with X to a multiple of 4
+    std::vector<uint32_t> order(n);
+    for (size_t i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    struct ShorterFirst {
+        const int32_t *len;
+        bool operator()(uint32_t a, uint32_t b) const { return len[a] < len[b] || (len[a] == len[b] && a < b); }
+    } shorterFirst = {dbLens};
+    std::sort(order.begin(), order.end(), shorterFirst);
+    std::vector<size_t> offsets(n + 1);
+    std::vector<int32_t> lengths(n);
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        offsets[i] = total;
+        lengths[i] = dbLens[order[i]];
+        total += ((size_t) lengths[i] + 3) / 4 * 4;
+    }
+    offsets[n] = total;
+    if (rnaGpuFits(n, total) == false) {
+        // this hit list does not fit on the GPU: SWIPE kernel
+        swipeForward(dbSeqs, dbLens, n, gapOpen, gapExtend, out);
+        return true;
+    }
+    std::vector<char> data(total + 16, (char) (A - 1));
+    for (size_t i = 0; i < n; ++i) {
+        memcpy(data.data() + offsets[i], dbSeqs[order[i]], lengths[i]);
+    }
+    std::vector<char> query(qlen, 0);
+    std::vector<Marv::Result> res(n, Marv::Result(0, 0, -1, -1));
+    std::vector<char> got(n, 0);
+    size_t found = 0;
+    {
+        // one GPU job at a time; the calling threads queue here
+        std::lock_guard<std::mutex> lock(rnaGpuForwardMutex);
+        Marv *marv = rnaNewMarv(n, A);
+        void *h = marv->loadDb(data.data(), offsets.data(), lengths.data(), total);
+        marv->setDb(h);
+        Marv::Stats st = marv->search_scoreEndpos(res.data(), query.data(), qlen, pssm.data(), (int) n,
+                                                  Marv::SMITH_WATERMAN_ENDPOS, -(int) gapOpen, -(int) gapExtend, true, true);
+        found = st.results;
+        // the Marv must be gone before its database handle
+        delete marv;
+        Marv::freeDb(h);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        s_align &r = out[i];
+        r.dbStartPos1 = -1;
+        r.qStartPos1 = -1;
+        r.cigar = 0;
+        r.cigarLen = 0;
+        r.word = 0;
+        r.score1 = 0;
+        r.dbEndPos1 = -1;
+        r.qEndPos1 = qlen - 1;
+        r.score2 = 0;
+        r.ref_end2 = -1;
+    }
+    for (size_t k = 0; k < found && k < n; ++k) {
+        if (res[k].id >= n) {
+            continue;
+        }
+        const uint32_t t = order[res[k].id];
+        got[t] = 1;
+        if (res[k].score <= 0) {
+            continue;
+        }
+        s_align &r = out[t];
+        r.score1 = res[k].score;
+        r.dbEndPos1 = res[k].dbEndPos;
+        r.qEndPos1 = res[k].qEndPos;
+        // the striped byte kernel gives up at score + bias >= 255 and the word kernel takes over
+        r.word = (res[k].score + bias >= 255) ? 1 : 0;
+    }
+    for (size_t t = 0; t < n; ++t) {
+        // not returned by the GPU, or a score the word kernel cannot hold: striped kernels
+        if (got[t] == 0 || out[t].score1 >= (uint32_t) INT16_MAX) {
+            out[t] = profile->isProfile ? alignScoreEndPos<PROFILE_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0)
+                                        : alignScoreEndPos<SEQ_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0);
+        }
+    }
+    return true;
+#else
+    (void) dbSeqs; (void) dbLens; (void) n; (void) gapOpen; (void) gapExtend; (void) out;
+    return false;
+#endif
+}
+
+#if defined(HAVE_CUDA)
+static Marv *rnaGpuDbMarv = NULL;
+static void *rnaGpuDbHandle = NULL;
+static size_t rnaGpuDbEntries = 0;
+#endif
+
+void RnaSmithWaterman::gpuDbFree() {
+#if defined(HAVE_CUDA)
+    std::lock_guard<std::mutex> lock(rnaGpuForwardMutex);
+    if (rnaGpuDbMarv != NULL) {
+        // the Marv must be gone before its database handle
+        delete rnaGpuDbMarv;
+        Marv::freeDb(rnaGpuDbHandle);
+        rnaGpuDbMarv = NULL;
+        rnaGpuDbHandle = NULL;
+        rnaGpuDbEntries = 0;
+    }
+#endif
+}
+
+static size_t rnaGpuMemLimit = 0;
+void RnaSmithWaterman::gpuSetMemLimit(size_t bytes) {
+    rnaGpuMemLimit = bytes;
+}
+#if defined(HAVE_CUDA)
+static Marv *rnaNewMarv(size_t n, int alphabetSize) {
+    return new Marv(n, alphabetSize);
+}
+// Whether n targets of `total` residues can be held whole on the GPU, within --gpu-sw-mem. A database that does not
+// fit is never handed to libmarv: it would stream it in batches, and that path returned wrong scores for long
+// queries when tested. The callers align on the CPU instead.
+static bool rnaGpuFits(size_t n, size_t total) {
+    const size_t bytes = total + (n + 1) * (sizeof(int32_t) + sizeof(size_t));
+    const size_t reserve = (size_t) 1 << 30;
+    if (rnaGpuMemLimit != 0 && bytes > rnaGpuMemLimit) {
+        return false;
+    }
+    const size_t freeMem = Marv::freeGpuMemory();
+    return freeMem > reserve && bytes <= freeMem - reserve;
+}
+#endif
+
+bool RnaSmithWaterman::gpuDbLoad(char *data, size_t *offsets, int32_t *lengths, size_t n, size_t total, int alphabetSize) {
+#if defined(HAVE_CUDA)
+    gpuDbFree();
+    if (n == 0 || rnaGpuFits(n, total) == false) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(rnaGpuForwardMutex);
+    rnaGpuDbMarv = rnaNewMarv(n, alphabetSize);
+    rnaGpuDbHandle = rnaGpuDbMarv->loadDb(data, offsets, lengths, total);
+    rnaGpuDbMarv->setDb(rnaGpuDbHandle);
+    // setDb only plans the batches: upload now
+    rnaGpuDbMarv->prefetch();
+    rnaGpuDbEntries = n;
+    return true;
+#else
+    (void) data; (void) offsets; (void) lengths; (void) n; (void) total; (void) alphabetSize;
+    return false;
+#endif
+}
+
+bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                                    uint8_t gapOpen, uint8_t gapExtend, const unsigned char *maskLetters, int nMask,
+                                    int endShift, s_align *out) {
+#if defined(HAVE_CUDA)
+    if (rnaGpuDbMarv == NULL) {
+        return false;
+    }
+    const int32_t qlen = profile->query_length;
+    const int32_t A = profile->alphabetSize;
+    const int bias = profile->bias;
+    // PSSM as libmarv reads it: pssm[a * qlen + i] = score of query position i against target state a
+    std::vector<int8_t> pssm((size_t) A * qlen);
+    for (int32_t a = 0; a < A; ++a) {
+        for (int32_t i = 0; i < qlen; ++i) {
+            int v;
+            if (profile->isProfile) {
+                v = profile->mat[a * qlen + i];
+            } else {
+                v = profile->mat[a * A + profile->query_sequence[i]] + profile->composition_bias[i];
+            }
+            pssm[(size_t) a * qlen + i] = (int8_t) v;
+        }
+    }
+    // states this query's strand never meets in its own encoding of a target: no local alignment can use them
+    for (int m = 0; m < nMask; ++m) {
+        if (maskLetters[m] < A) {
+            memset(pssm.data() + (size_t) maskLetters[m] * qlen, -100, qlen);
+        }
+    }
+    // (database id, slot of this call), by id; a target listed twice is scored once
+    std::vector<std::pair<int32_t, uint32_t> > idSlot;
+    idSlot.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] >= 0) {
+            idSlot.push_back(std::make_pair(ids[i], (uint32_t) i));
+        }
+    }
+    std::sort(idSlot.begin(), idSlot.end());
+    std::vector<int32_t> subset;
+    subset.reserve(idSlot.size());
+    for (size_t i = 0; i < idSlot.size(); ++i) {
+        if (i == 0 || idSlot[i].first != idSlot[i - 1].first) {
+            subset.push_back(idSlot[i].first);
+        }
+    }
+    std::vector<char> query(qlen, 0);
+    std::vector<Marv::Result> res(subset.size(), Marv::Result(0, 0, -1, -1));
+    std::vector<char> got(n, 0);
+    size_t found = 0;
+    if (subset.empty() == false) {
+        // one GPU job at a time; the calling threads queue here
+        std::lock_guard<std::mutex> lock(rnaGpuForwardMutex);
+        Marv::Stats st = rnaGpuDbMarv->search_scoreEndpos(res.data(), query.data(), qlen, pssm.data(), (int) subset.size(),
+                                                          Marv::SMITH_WATERMAN_ENDPOS, -(int) gapOpen, -(int) gapExtend,
+                                                          true, true, &subset);
+        found = st.results;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        s_align &r = out[i];
+        r.dbStartPos1 = -1;
+        r.qStartPos1 = -1;
+        r.cigar = 0;
+        r.cigarLen = 0;
+        r.word = 0;
+        r.score1 = 0;
+        r.dbEndPos1 = -1;
+        r.qEndPos1 = qlen - 1;
+        r.score2 = 0;
+        r.ref_end2 = -1;
+    }
+    for (size_t k = 0; k < found && k < res.size(); ++k) {
+        const std::pair<int32_t, uint32_t> key((int32_t) res[k].id, 0);
+        std::vector<std::pair<int32_t, uint32_t> >::const_iterator it = std::lower_bound(idSlot.begin(), idSlot.end(), key);
+        for (; it != idSlot.end() && it->first == (int32_t) res[k].id; ++it) {
+            const uint32_t t = it->second;
+            got[t] = 1;
+            if (res[k].score <= 0) {
+                continue;
+            }
+            s_align &r = out[t];
+            r.score1 = res[k].score;
+            r.dbEndPos1 = res[k].dbEndPos - endShift;
+            r.qEndPos1 = res[k].qEndPos;
+            // the striped byte kernel gives up at score + bias >= 255 and the word kernel takes over
+            r.word = (res[k].score + bias >= 255) ? 1 : 0;
+        }
+    }
+    // not in the GPU database or not returned by the GPU: uploaded as a database of their own when there are enough
+    // of them to pay for the setup of one (gpuForward, which falls back to SWIPE if they do not fit), else the
+    // SWIPE kernel, as one batch
+    std::vector<uint32_t> missIdx;
+    for (size_t t = 0; t < n; ++t) {
+        if (got[t] == 0) {
+            missIdx.push_back((uint32_t) t);
+        } else if (out[t].score1 >= (uint32_t) INT16_MAX) {
+            // a score the word kernel cannot hold: striped kernels
+            out[t] = profile->isProfile ? alignScoreEndPos<PROFILE_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0)
+                                        : alignScoreEndPos<SEQ_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0);
+        }
+    }
+    if (missIdx.empty() == false) {
+        std::vector<const unsigned char *> missSeq(missIdx.size());
+        std::vector<int32_t> missLen(missIdx.size());
+        std::vector<s_align> missOut(missIdx.size());
+        for (size_t m = 0; m < missIdx.size(); ++m) {
+            missSeq[m] = dbSeqs[missIdx[m]];
+            missLen[m] = dbLens[missIdx[m]];
+        }
+        const size_t gpuMissMin = 4096;
+        if (missIdx.size() < gpuMissMin
+            || gpuForward(missSeq.data(), missLen.data(), missIdx.size(), gapOpen, gapExtend, missOut.data()) == false) {
+            swipeForward(missSeq.data(), missLen.data(), missIdx.size(), gapOpen, gapExtend, missOut.data());
+        }
+        for (size_t m = 0; m < missIdx.size(); ++m) {
+            out[missIdx[m]] = missOut[m];
+        }
+    }
+    return true;
+#else
+    (void) ids; (void) dbSeqs; (void) dbLens; (void) n; (void) gapOpen; (void) gapExtend; (void) out;
+    return false;
+#endif
 }

@@ -2,6 +2,7 @@
 // 8-bit saturating (bias trick), 16-bit saturating and 32-bit scalar precision, parallel over subjects with OpenMP.
 // GNU vector extensions with 16/32/64-byte vectors (64 needs AVX-512BW); MARV_SIMD_WIDTH=16|32|64 overrides.
 #include "../aligners/make_aligner_headers.cuh"
+#include "../metal/marv_sw_endpos_core.h"
 
 #include <omp.h>
 #include <functional>
@@ -502,6 +503,63 @@ private:
     }
 };
 
+// Smith-Waterman with end positions: the scalar int32 kernel of the Metal backend (marv_sw_endpos_core.h), parallel
+// over subjects with OpenMP.
+class SimdSwEndposAligner final : public MultiConfigScoreWithEndPosAlignerInterface {
+public:
+    bool isSingleTile(const OneToAllInputDataPSSM&) const override { return true; }
+    int getTileSize(const OneToAllInputDataPSSM& in) const override { return in.queryLength; }
+    AlignmentAlgorithmE getAlignmentAlgorithm() const override { return AlignmentAlgorithmE::SW; }
+    Datatype getScoreDatatype(int) const override { return Datatype::Int; }
+    size_t getMinimumSuggestedTempBytes_multiTile(const OneToAllInputDataPSSM&) const override { return 0; }
+
+    void makeGpuPssm(GpuConvertedPSSM& result, const cuda::std::mdspan<std::int8_t, cuda::std::dextents<int, 2>> view, cudaStream_t) override {
+        const int rows = view.extent(0), cols = view.extent(1);
+        result.kindOfPssm = GpuConvertedPSSM::Kind::SW;
+        result.alphabetSize = rows;
+        result.queryLength = cols;
+        result.groupsize = 0;
+        result.numRegs = 0;
+        result.allocatedNumRegs = 0;
+        result.columnstride = cols;
+        result.data.resize((size_t) rows * cols);
+        memcpy(result.data.data(), view.data_handle(), (size_t) rows * cols);
+    }
+
+    void scoreEndPos_singleTile(int* const scores, int* const subjectEndsExcl, int* const queryEndsExcl, const OneToAllInputDataPSSM& in,
+                                const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs, cudaStream_t) override {
+        run(scores, subjectEndsExcl, queryEndsExcl, in, pssm, gapArgs);
+    }
+    void scoreEndPos_multiTile(char*, size_t, int* const scores, int* const subjectEndsExcl, int* const queryEndsExcl,
+                               const OneToAllInputDataPSSM& in, const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs, cudaStream_t) override {
+        run(scores, subjectEndsExcl, queryEndsExcl, in, pssm, gapArgs);
+    }
+
+private:
+    void run(int* const scores, int* const subjectEndsExcl, int* const queryEndsExcl, const OneToAllInputDataPSSM& in,
+             const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs) {
+        const int n = in.numAlignments;
+        const int L = in.queryLength;
+        if (n <= 0 || L == 0) return;
+        if (pssm.kindOfPssm != GpuConvertedPSSM::Kind::SW || pssm.queryLength != in.queryLength) throw std::runtime_error("libmarv/SIMD: PSSM does not match the query");
+        const int8_t* raw = (const int8_t*) pssm.data.data();
+        const unsigned char* table = in.letterTranslation;
+        #pragma omp parallel
+        {
+            std::vector<int> H(L), F(L);
+            #pragma omp for schedule(dynamic, 16)
+            for (int i = 0; i < n; i++) {
+                const MarvSwEndposResult r = marvSwEndposOne((const char*) in.getSubject(i), in.getSubjectLength(i), raw,
+                    pssm.columnstride, L, pssm.alphabetSize, table, table != nullptr,
+                    gapArgs.gapopenscore, gapArgs.gapextendscore, H.data(), F.data());
+                scores[i] = r.score;
+                subjectEndsExcl[i] = r.subjectEndExcl;
+                queryEndsExcl[i] = r.queryEndExcl;
+            }
+        }
+    }
+};
+
 [[noreturn]] void notOnSimd(const char* what) {
     throw std::runtime_error(std::string("libmarv/SIMD: ") + what + " is not implemented on the SIMD backend");
 }
@@ -514,6 +572,6 @@ std::unique_ptr<MultiConfigScoreOnlyAlignerInterface> make_multiconfig_gapless_a
 std::unique_ptr<MultiConfigScoreOnlyAlignerInterface> make_multiconfig_sw_aligner_32bit() { notOnSimd("Smith-Waterman"); }
 std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_gapless_endpos_aligner_16bit() { notOnSimd("gapless end-position alignment"); }
 std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_gapless_endpos_aligner_32bit() { notOnSimd("gapless end-position alignment"); }
-std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_sw_endpos_aligner_32bit() { notOnSimd("Smith-Waterman end-position alignment"); }
+std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_sw_endpos_aligner_32bit() { return std::make_unique<SimdSwEndposAligner>(); }
 
 } // namespace libmarv

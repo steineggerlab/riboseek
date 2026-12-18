@@ -211,6 +211,9 @@ int riboseekSearch(int argc, const char **argv, const Command &command) {
     std::vector<MMseqsParameter*> alignWithStrand = par.align;
     alignWithStrand.push_back(&par.PARAM_STRAND);
     alignWithStrand.push_back(&par.PARAM_DB_SIZE);
+    alignWithStrand.push_back(&par.PARAM_SWIPE);
+    alignWithStrand.push_back(&par.PARAM_GPU_SW);
+    alignWithStrand.push_back(&par.PARAM_GPU_SW_MEM);
 
     for (int i = 0; i < par.numIterations; i++) {
         // Match old MMseqs2 nucl-nucl iterative search: realign disabled across

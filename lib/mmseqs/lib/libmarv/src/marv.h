@@ -31,6 +31,10 @@ public:
     void* loadDb(char* data, size_t* offset, int32_t* length, size_t dbByteSize);
     void* loadDb(char* data, size_t dbByteSize, void* otherdb);
     void setDb(void* dbhandle);
+    // release a handle returned by loadDb(data, offset, length, size) (CUDA backend); the Marv using it must be gone
+    static void freeDb(void* dbhandle);
+    // free memory of the current GPU in bytes (CUDA backend), 0 if it cannot be read
+    static size_t freeGpuMemory();
     void setDbWithAllocation(void* dbhandle, const std::string& allocationinfo);
     std::string getDbMemoryHandle();
 

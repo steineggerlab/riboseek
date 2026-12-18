@@ -49,7 +49,7 @@ void RnaMatcher::initQuery(Sequence* query){
 
 RnaMatcher::result_t RnaMatcher::getSWResult(Sequence* dbSeq, const int, bool isReverse, const int covMode, const float covThr,
                                        const double evalThr, unsigned int alignmentMode, unsigned int seqIdMode, bool isIdentity,
-                                       bool wrappedScoring, bool reverse){
+                                       bool wrappedScoring, bool reverse, const s_align *pre){
 
     // calculation of the score and traceback of the alignment
     int32_t maskLen = currentQuery->L / 2;
@@ -62,7 +62,7 @@ RnaMatcher::result_t RnaMatcher::getSWResult(Sequence* dbSeq, const int, bool is
         alignment = aligner->ssw_align(dbSeq->numSequence,
                                        dbSeq->L, backtrace,
                                        gapOpen, gapExtend, alignmentMode, evalThr, evaluer, covMode,
-                                       covThr, correlationScoreWeight, maskLen, reverse);
+                                       covThr, correlationScoreWeight, maskLen, reverse, pre);
     } else {
         alignment = aligner->scoreIdentical(dbSeq->numSequence, dbSeq->L, evaluer, alignmentMode, backtrace);
     }

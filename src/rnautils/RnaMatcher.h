@@ -126,7 +126,20 @@ public:
 
     // run SSE2 parallelized Smith-Waterman alignment calculation and traceback
     result_t getSWResult(Sequence* dbSeq, const int diagonal, bool isReverse, const int covMode, const float covThr, const double evalThr,
-                         unsigned int alignmentMode, unsigned int seqIdMode, bool isIdentical, bool wrappedScoring=false, bool reverse=false);
+                         unsigned int alignmentMode, unsigned int seqIdMode, bool isIdentical, bool wrappedScoring=false, bool reverse=false,
+                         const s_align *pre = NULL);
+
+    // SWIPE forward pass of the current query against n targets (see RnaSmithWaterman::swipeForward)
+    void swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n, s_align *out) {
+        aligner->swipeForward(dbSeqs, dbLens, n, gapOpen, gapExtend, out);
+    }
+    bool gpuForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n, s_align *out) {
+        return aligner->gpuForward(dbSeqs, dbLens, n, gapOpen, gapExtend, out);
+    }
+    bool gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                      const unsigned char *maskLetters, int nMask, int endShift, s_align *out) {
+        return aligner->gpuForwardDb(ids, dbSeqs, dbLens, n, gapOpen, gapExtend, maskLetters, nMask, endShift, out);
+    }
 
     // need for sorting the results
     static bool compareHits(const result_t &first, const result_t &second) {

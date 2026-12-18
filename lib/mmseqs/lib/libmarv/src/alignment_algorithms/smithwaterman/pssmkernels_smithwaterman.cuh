@@ -504,11 +504,14 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_singletile(
                     myQueryEndInclusive,
                     mySubjectEndInclusive);
                 const int3 maxPacked = compatibility::group_reduce(group, packed, [](int3 l, int3 r){
-                    if(l.x > r.x){
-                        return l;
-                    }else{
-                        return r;
+                    // ties: smaller subject end, then smaller query end (as riboseek's striped kernel)
+                    if(l.x != r.x){
+                        return l.x > r.x ? l : r;
                     }
+                    if(l.z != r.z){
+                        return l.z < r.z ? l : r;
+                    }
+                    return l.y <= r.y ? l : r;
                 });
 
                 const int alignmentScore = maxPacked.x;
@@ -774,7 +777,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
             scoresM[0] = MathOps::add_max_relu(scoreDiag, fooArray[0], MathOps::max(E, scoresF[0]));
             scoreDiag = upTempScore;
             if constexpr (withEndPosition){
-                if(maxObserved < scoresM[0]){
+                if(maxObserved < scoresM[0] || (maxObserved == scoresM[0] && row < positionOfMaxObserved_y)){
                     maxObserved = scoresM[0];
                     positionOfMaxObserved_tileNr = tileNr;
                     positionOfMaxObserved_itemIndex = 0;
@@ -793,7 +796,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                 scoresM[k] = MathOps::add_max_relu(scoreDiag, fooArray[k], MathOps::max(E, scoresF[k]));
                 scoreDiag = upTempScore;
                 if constexpr (withEndPosition){
-                    if(maxObserved < scoresM[k]){
+                    if(maxObserved < scoresM[k] || (maxObserved == scoresM[k] && row < positionOfMaxObserved_y)){
                         maxObserved = scoresM[k];
                         positionOfMaxObserved_tileNr = tileNr;
                         positionOfMaxObserved_itemIndex = k;
@@ -817,7 +820,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     scoresM[4*i + k] = MathOps::add_max_relu(scoreDiag, fooArray[k], MathOps::max(E, scoresF[4*i + k]));
                     scoreDiag = upTempScore;
                     if constexpr (withEndPosition){
-                        if(maxObserved < scoresM[4*i + k]){
+                        if(maxObserved < scoresM[4*i + k] || (maxObserved == scoresM[4*i + k] && row < positionOfMaxObserved_y)){
                             maxObserved = scoresM[4*i + k];
                             positionOfMaxObserved_tileNr = tileNr;
                             positionOfMaxObserved_itemIndex = 4*i + k;
@@ -853,7 +856,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
             ScoreType tempM = scoresM[0];
             scoresM[0] = MathOps::add_max_relu(scoreDiag, fooArray[0], MathOps::max(E, scoresF[0]));
             if constexpr (withEndPosition){
-                if(maxObserved < scoresM[0]){
+                if(maxObserved < scoresM[0] || (maxObserved == scoresM[0] && row < positionOfMaxObserved_y)){
                     maxObserved = scoresM[0];
                     positionOfMaxObserved_tileNr = tileNr;
                     positionOfMaxObserved_itemIndex = 0;
@@ -871,7 +874,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                 tempM = scoresM[i];
                 scoresM[i] = MathOps::add_max_relu(scoreDiag, fooArray[i], MathOps::max(E, scoresF[i]));
                 if constexpr (withEndPosition){
-                    if(maxObserved < scoresM[i]){
+                    if(maxObserved < scoresM[i] || (maxObserved == scoresM[i] && row < positionOfMaxObserved_y)){
                         maxObserved = scoresM[i];
                         positionOfMaxObserved_tileNr = tileNr;
                         positionOfMaxObserved_itemIndex = i;
@@ -896,7 +899,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     tempM = scoresM[index];
                     scoresM[index] = MathOps::add_max_relu(scoreDiag, fooArray[i], MathOps::max(E, scoresF[index]));
                     if constexpr (withEndPosition){
-                        if(maxObserved < scoresM[index]){
+                        if(maxObserved < scoresM[index] || (maxObserved == scoresM[index] && row < positionOfMaxObserved_y)){
                             maxObserved = scoresM[index];
                             positionOfMaxObserved_tileNr = tileNr;
                             positionOfMaxObserved_itemIndex = index;
@@ -1389,11 +1392,14 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     myQueryEndInclusive,
                     mySubjectEndInclusive);
                 const int3 maxPacked = compatibility::group_reduce(group, packed, [](int3 l, int3 r){
-                    if(l.x > r.x){
-                        return l;
-                    }else{
-                        return r;
+                    // ties: smaller subject end, then smaller query end (as riboseek's striped kernel)
+                    if(l.x != r.x){
+                        return l.x > r.x ? l : r;
                     }
+                    if(l.z != r.z){
+                        return l.z < r.z ? l : r;
+                    }
+                    return l.y <= r.y ? l : r;
                 });
 
                 const int alignmentScore = maxPacked.x;

@@ -4,6 +4,7 @@
 #include "cuda_metal_launch.h"
 #include "marv_metal_shared.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -279,6 +280,195 @@ private:
     }
 };
 
+// Smith-Waterman with end positions: one subject per SIMD-group, the query split over its 32 lanes (sw_metal.metal).
+struct SwLayout {
+    unsigned regs;     // query columns per lane
+    uint32_t numTiles; // passes over the subject, 32 * regs columns each
+    bool tiled;
+};
+
+// Queries above kSwMaxSinglePassColumns are computed in tiles of at most kSwMaxTileColumns columns. Fewer registers are
+// slower (M5, Rfam queries of 3,500 to 4,000 nt: 99 GCUPS with 8, 113 with 16, 117 with 20, 118 with 24).
+constexpr uint32_t kSwMaxSinglePassColumns = 32 * 24;
+constexpr uint32_t kSwMaxTileColumns = 32 * 24;
+
+SwLayout swLayout(uint32_t queryLength) {
+    auto regsFor = [](std::initializer_list<unsigned> available, uint32_t columns) {
+        for (unsigned r : available) if (columns <= 32 * r) return r;
+        throw std::runtime_error("libmarv/Metal: no Smith-Waterman kernel for this many columns");
+    };
+    if (queryLength <= kSwMaxSinglePassColumns) {
+        return {regsFor({1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 20u, 24u}, queryLength), 1, false};
+    }
+    const uint32_t numTiles = (queryLength + kSwMaxTileColumns - 1) / kSwMaxTileColumns;
+    const unsigned regs = regsFor({4u, 6u, 8u, 10u, 12u, 14u, 16u, 20u, 24u}, (queryLength + numTiles - 1) / numTiles);
+    return {regs, (queryLength + 32 * regs - 1) / (32 * regs), true};
+}
+
+class MetalSwEndposAligner final : public MultiConfigScoreWithEndPosAlignerInterface {
+public:
+    ~MetalSwEndposAligner() override { marvBackendSync(); }
+
+    bool isSingleTile(const OneToAllInputDataPSSM&) const override { return true; }
+    int getTileSize(const OneToAllInputDataPSSM& in) const override { return in.queryLength; }
+    AlignmentAlgorithmE getAlignmentAlgorithm() const override { return AlignmentAlgorithmE::SW; }
+    Datatype getScoreDatatype(int) const override { return Datatype::Int; }
+    size_t getMinimumSuggestedTempBytes_multiTile(const OneToAllInputDataPSSM&) const override { return 0; }
+
+    void makeGpuPssm(GpuConvertedPSSM& result, const cuda::std::mdspan<std::int8_t, cuda::std::dextents<int, 2>> hostPssmView,
+                     cudaStream_t) override {
+        const int rows = hostPssmView.extent(0);
+        const int cols = hostPssmView.extent(1);
+        const SwLayout layout = swLayout(std::max(cols, 1));
+        result.kindOfPssm = GpuConvertedPSSM::Kind::SW;
+        result.alphabetSize = rows;
+        result.queryLength = cols;
+        result.groupsize = 0;
+        result.numRegs = 0;
+        result.allocatedNumRegs = 0;
+        result.columnstride = (int) (layout.numTiles * 32u * layout.regs);
+        // every query column is matched at most once, so this bounds gapped scores as well
+        result.gaplessScoreBound = 0;
+        for (int c = 0; c < cols; ++c) {
+            int best = 0;
+            for (int r = 0; r < rows; ++r) best = std::max(best, (int) hostPssmView(r, c));
+            result.gaplessScoreBound += best;
+        }
+        // columns behind the query and one extra row (subject rows outside the subject) hold the minimum score
+        std::vector<int8_t> padded((size_t) (rows + 1) * result.columnstride, (int8_t) -128);
+        for (int r = 0; r < rows; ++r)
+            memcpy(padded.data() + (size_t) r * result.columnstride, hostPssmView.data_handle() + (size_t) r * cols, cols);
+        result.data.resize(padded.size());
+        cudaMemcpy(result.data.data(), padded.data(), padded.size(), cudaMemcpyHostToDevice);
+    }
+
+    void scoreEndPos_singleTile(int* const devAlignmentScores, int* const d_subjectEndPositionsExcl, int* const d_queryEndPositionsExcl,
+                                const OneToAllInputDataPSSM& inputData, const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs,
+                                cudaStream_t stream) override {
+        run(devAlignmentScores, d_subjectEndPositionsExcl, d_queryEndPositionsExcl, inputData, pssm, gapArgs, stream);
+    }
+
+    void scoreEndPos_multiTile(char*, size_t, int* const devAlignmentScores, int* const d_subjectEndPositionsExcl,
+                               int* const d_queryEndPositionsExcl, const OneToAllInputDataPSSM& inputData,
+                               const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs, cudaStream_t stream) override {
+        run(devAlignmentScores, d_subjectEndPositionsExcl, d_queryEndPositionsExcl, inputData, pssm, gapArgs, stream);
+    }
+
+private:
+    // carry rows of all subjects of a slice
+    static constexpr size_t kCarryBudget = (size_t) 256 << 20;
+    // cells per command buffer: long enough to fill the GPU, far below the time macOS allows a command buffer
+    static constexpr uint64_t kCellsPerSlice = (uint64_t) 20'000'000'000;
+    static constexpr unsigned kThreadsPerThreadgroup = 64;
+    helpers::SimpleAllocationDevice<char, 0> carry;
+    size_t carryBytes = 0;
+
+    static size_t int32Base(const void* ptr, const char* what) {
+        const size_t bytes = resolveOrThrow(ptr, what);
+        if (bytes % sizeof(int32_t)) throw std::runtime_error(std::string("libmarv/Metal: misaligned ") + what);
+        return bytes / sizeof(int32_t);
+    }
+
+    void run(int* const devAlignmentScores, int* const d_subjectEnds, int* const d_queryEnds, const OneToAllInputDataPSSM& in,
+             const GpuConvertedPSSM& pssm, GapScoreArgs gapArgs, cudaStream_t stream) {
+        const uint32_t L = (uint32_t) in.queryLength;
+        const int n = in.numAlignments;
+        if (n <= 0 || L == 0) return;
+        if (pssm.kindOfPssm != GpuConvertedPSSM::Kind::SW || pssm.queryLength != (SequenceLengthT) L) {
+            throw std::runtime_error("libmarv/Metal: PSSM does not match the query");
+        }
+        const SwLayout layout = swLayout(L);
+        // E and F never fall below minus one gap opening, so only the score bound and the gap costs decide
+        const bool int16 = pssm.gaplessScoreBound < 32000 && gapArgs.gapopenscore > -16000 && gapArgs.gapextendscore > -16000;
+        const std::string kernelName = std::string(layout.tiled ? "sw_tiled_" : "sw_") + (int16 ? "s_r" : "i_r") + std::to_string(layout.regs);
+        const size_t maxThreads = metalKernelMaxThreads(kernelName.c_str());
+        if (maxThreads < kThreadsPerThreadgroup) throw std::runtime_error("libmarv/Metal: kernel not usable: " + kernelName);
+
+        // the previous dispatches may still write the batch this one reads on the host
+        marvBackendSync();
+        auto subjectLength = [&](int i) { return (size_t) std::max<int32_t>(in.d_subjectLengths[in.indexIndirection[i]], 0); };
+        size_t longest = 1;
+        if (layout.tiled) for (int i = 0; i < n; ++i) longest = std::max(longest, subjectLength(i));
+        const size_t carryStride = longest * (int16 ? 1 : 2);
+        size_t maxItems = (size_t) n;
+        if (layout.tiled) {
+            maxItems = std::min(maxItems, std::max<size_t>(1, kCarryBudget / (2 * carryStride * sizeof(int32_t))));
+            const size_t neededBytes = maxItems * 2 * carryStride * sizeof(int32_t);
+            if (neededBytes > carryBytes) {
+                carry.resize(neededBytes);
+                carryBytes = neededBytes;
+            }
+        }
+
+        // d_subjectOffsets is transform(counting, {convertToZeroBased, parent})
+        const auto& offsetOp = in.d_subjectOffsets.functor();
+        const size_t* offsets = offsetOp.parent;
+
+        MarvMetalSwParams params{};
+        params.alphabetSize = (uint32_t) pssm.alphabetSize;
+        params.pssmStride = (uint32_t) pssm.columnstride;
+        params.gapOpen = gapArgs.gapopenscore;
+        params.gapExtend = gapArgs.gapextendscore;
+        params.numTiles = layout.numTiles;
+        params.lastLane = (L - 1 - (layout.numTiles - 1) * 32u * layout.regs) / layout.regs;
+        params.charsBase = resolveOrThrow(in.d_subjects, "subject data");
+        const size_t offBytes = resolveOrThrow(offsets, "subject offsets");
+        if (offBytes % sizeof(size_t)) throw std::runtime_error("libmarv/Metal: misaligned subject offsets");
+        params.offsetsBase = offBytes / sizeof(size_t);
+        if (offsetOp.convertToZeroBased) params.flags |= MARV_METAL_FLAG_ZERO_OFFSETS;
+        params.lengthsBase = int32Base(in.d_subjectLengths, "subject lengths");
+        params.pssmBase = resolveOrThrow(pssm.data.data(), "PSSM");
+        params.scoresBase = int32Base(devAlignmentScores, "score output");
+        params.subjectEndsBase = int32Base(d_subjectEnds, "subject end output");
+        params.queryEndsBase = int32Base(d_queryEnds, "query end output");
+        params.carryBase = layout.tiled ? int32Base(carry.data(), "Smith-Waterman tile carry") : 0;
+        params.carryStride = carryStride;
+        const int32_t* idList = in.indexIndirection.ptr;
+        if (idList != nullptr) {
+            params.idsBase = int32Base(idList, "subject id list");
+            params.flags |= MARV_METAL_FLAG_ID_LIST;
+        } else {
+            params.indexOffset = (uint32_t) in.indexIndirection.offset;
+        }
+
+        // setBytes copies the table and the parameters into the command encoder
+        unsigned char unusedTable[256]{};
+        const unsigned char* table = in.letterTranslation ? in.letterTranslation : unusedTable;
+        if (in.letterTranslation) params.flags |= MARV_METAL_FLAG_TRANSLATE;
+
+        MetalKernelArg args[11];
+        args[0] = MetalKernelArg::buffer(in.d_subjects);
+        args[1] = MetalKernelArg::buffer(offsets);
+        args[2] = MetalKernelArg::buffer(in.d_subjectLengths);
+        args[3] = MetalKernelArg::buffer(pssm.data.data());
+        args[4] = MetalKernelArg::buffer(devAlignmentScores);
+        args[6] = MetalKernelArg::buffer(idList != nullptr ? (const void*) idList : (const void*) devAlignmentScores);
+        args[7] = MetalKernelArg{table, 256, false};
+        args[8] = MetalKernelArg::buffer(layout.tiled ? (const void*) carry.data() : (const void*) devAlignmentScores);
+        args[9] = MetalKernelArg::buffer(d_subjectEnds);
+        args[10] = MetalKernelArg::buffer(d_queryEnds);
+        for (size_t offset = 0; offset < (size_t) n; ) {
+            size_t items = 0;
+            uint64_t cells = 0;
+            while (offset + items < (size_t) n && items < maxItems && (items == 0 || cells < kCellsPerSlice)) {
+                cells += (uint64_t) pssm.columnstride * subjectLength((int) (offset + items));
+                ++items;
+            }
+            params.listOffset = (uint32_t) offset;
+            params.numItems = (uint32_t) items;
+            args[5] = MetalKernelArg::bytes(params);
+            const unsigned perGroup = kThreadsPerThreadgroup / 32;
+            const unsigned grid = (unsigned) ((items + perGroup - 1) / perGroup);
+            if (metalLaunchKernel(kernelName.c_str(), args, 11, grid, kThreadsPerThreadgroup, 0, stream) != cudaSuccess) {
+                throw std::runtime_error("libmarv/Metal: launch of " + kernelName + " failed");
+            }
+            // one command buffer per slice: it bounds the run time of each, and the next slice reuses the carry rows
+            marvBackendSync();
+            offset += items;
+        }
+    }
+};
+
 [[noreturn]] void notOnMetal(const char* what) {
     throw std::runtime_error(std::string("libmarv/Metal: ") + what + " is not implemented on the Metal backend");
 }
@@ -293,6 +483,6 @@ std::unique_ptr<MultiConfigScoreOnlyAlignerInterface> make_multiconfig_sw_aligne
 
 std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_gapless_endpos_aligner_16bit() { notOnMetal("gapless end-position alignment"); }
 std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_gapless_endpos_aligner_32bit() { notOnMetal("gapless end-position alignment"); }
-std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_sw_endpos_aligner_32bit() { notOnMetal("Smith-Waterman end-position alignment"); }
+std::unique_ptr<MultiConfigScoreWithEndPosAlignerInterface> make_multiconfig_sw_endpos_aligner_32bit() { return std::make_unique<MetalSwEndposAligner>(); }
 
 }

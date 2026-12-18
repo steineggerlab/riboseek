@@ -44,6 +44,32 @@ struct SearchWorkspaceCache {
         s->releaseQueryResources();
         if (maxBytes && s->workspaceBytes() <= maxBytes) search = std::move(s);
     }
+
+    // score + end position search workspace, kept between calls on the same database: building one allocates the
+    // kernel output arrays on the GPU, which costs far more than a search of a short hit list
+    std::unique_ptr<libmarv::ScoreEndposSearch> endpos;
+    libmarv::GpuDatabase* endposDb = nullptr;
+    int endposMaxTopN = 0;
+
+    libmarv::ScoreEndposSearch& acquireEndpos(libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
+        const int effectiveTopN = int(std::min(size_t(topN), db.getNumSequences()));
+        if (!(endpos && endposDb == &db && endposMaxTopN >= effectiveTopN && endpos->maxNumQueries == queries)) {
+            endpos.reset();
+            // room for later calls with a longer result list
+            const int capacity = int(std::max(size_t(effectiveTopN), std::min(db.getNumSequences(), size_t(1) << 22)));
+            endpos = std::make_unique<libmarv::ScoreEndposSearch>(db, outputSize, capacity, queries);
+            endposDb = &db;
+            endposMaxTopN = capacity;
+        }
+        endpos->topNSize = effectiveTopN;
+        return *endpos;
+    }
+    void resetAll() {
+        search.reset();
+        endpos.reset();
+        endposDb = nullptr;
+        endposMaxTopN = 0;
+    }
 };
 
 std::vector<Marv::Stats> convertSearchResultToMarvResults(
@@ -263,7 +289,8 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     int gex,
     bool /*int8IsAllowed*/,
     bool handleOverflows,
-    std::vector<libmarv::ReferenceIdT>* subsetIdsPtr //nullptr if unused
+    std::vector<libmarv::ReferenceIdT>* subsetIdsPtr, //nullptr if unused
+    SearchWorkspaceCache* workspaceCache = nullptr //keeps the search workspace between calls
 ){
     const std::vector<int>& deviceIds = gpuDatabase.getDeviceIds();
     
@@ -317,7 +344,12 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     }
 
     constexpr int kernelOutputArraySize = 10'000'000;
-    libmarv::ScoreEndposSearch scoreEndposSearch(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    std::unique_ptr<libmarv::ScoreEndposSearch> ownedSearch;
+    if(workspaceCache == nullptr){
+        ownedSearch = std::make_unique<libmarv::ScoreEndposSearch>(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    }
+    libmarv::ScoreEndposSearch& scoreEndposSearch = (workspaceCache == nullptr)
+        ? *ownedSearch : workspaceCache->acquireEndpos(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
 
 
     auto overflowSettings = libmarv::OverflowSettings::withoutOverflowCorrection();
@@ -560,7 +592,7 @@ Marv::~Marv() {
 }
 
 void Marv::releaseSearchWorkspace() {
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
 }
 
 std::vector<int> Marv::getDeviceIds() {
@@ -637,8 +669,34 @@ void Marv::setDbWithAllocation(void* dbhandle, const std::string& allocationinfo
 
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
     // OpaqueAllocationManager* manager = static_cast<OpaqueAllocationManager*>(allocationhandle);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
     gpuDatabase->setDatabase(dbPtr, allocations_remote);
+}
+
+size_t Marv::freeGpuMemory() {
+    // the smallest of all devices a Marv uses: it splits a database over them
+    int num = 0;
+    if (cudaGetDeviceCount(&num) != cudaSuccess || num <= 0) {
+        return 0;
+    }
+    int current = 0;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        return 0;
+    }
+    size_t smallest = SIZE_MAX;
+    for (int i = 0; i < num; i++) {
+        size_t freeMem = 0, totalMem = 0;
+        if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+            freeMem = 0;
+        }
+        smallest = std::min(smallest, freeMem);
+    }
+    cudaSetDevice(current);
+    return smallest;
+}
+
+void Marv::freeDb(void* dbhandle) {
+    delete static_cast<libmarv::MMseqsDB*>(dbhandle);
 }
 
 void Marv::setDb(void* dbhandle) {
@@ -646,7 +704,7 @@ void Marv::setDb(void* dbhandle) {
     auto doNothingDeleter = [](libmarv::MMseqsDB*){ /* do nothing */ };
     std::shared_ptr<libmarv::MMseqsDB> dbPtr(static_cast<libmarv::MMseqsDB*>(db), doNothingDeleter);
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
     gpuDatabase->setDatabase(dbPtr);
 }
 
@@ -856,7 +914,8 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
         gex,
         int8IsAllowed,
         handleOverflows,
-        subsetIdsPtr
+        subsetIdsPtr,
+        static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)
     );
 
     std::vector<Marv::Stats> marvStatsVector = convertSearchResultToMarvResults(
