@@ -1,5 +1,5 @@
-// Smith-Waterman with affine gaps over a PSSM, one subject per call: score and exclusive end positions. Shared by the
-// Metal kernel (sw_endpos in gapless_metal.metal) and the SIMD backend, so that both give the same result as the
+// Smith-Waterman with affine gaps over a PSSM, one subject per call: score and exclusive end positions. Used by the SIMD
+// backend and as the reference for the Metal kernels (sw_metal.metal), which must give the same result, as must the
 // CUDA kernel: a gap of length n costs gapopen + (n - 1) * gapextend (both negative), ties go to the smaller subject
 // end, then to the smaller query end.
 #ifndef MARV_SW_ENDPOS_CORE_H

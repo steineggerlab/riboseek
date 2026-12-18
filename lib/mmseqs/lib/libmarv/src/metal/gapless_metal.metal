@@ -2,7 +2,6 @@
 // permuted vec4 groups, PSSM cached in threadgroup memory (ScoreT or int8). Untiled kernel: one subject per SIMD-group.
 #include <metal_stdlib>
 #include "marv_metal_shared.h"
-#include "marv_sw_endpos_core.h"
 using namespace metal;
 
 // short saturates so that the shared overflow correction sees every out-of-range score
@@ -385,39 +384,3 @@ UNTILED(20) UNTILED(24) UNTILED(32) UNTILED(40) UNTILED(48) UNTILED(64)
     template [[host_name("gl_multitile_i_r" #R)]] kernel void gapless_multitile<R, int>(MULTITILE_ARGS);
 // tiles of at most 2048 columns for queries above 4096: 9 to 16 registers
 MULTITILE(9) MULTITILE(10) MULTITILE(11) MULTITILE(12) MULTITILE(13) MULTITILE(14) MULTITILE(15) MULTITILE(16)
-
-// Smith-Waterman with end positions: one subject per thread, scalar int32 (marv_sw_endpos_core.h). Each thread owns
-// 2 * queryLength ints of the state buffer.
-kernel void sw_endpos(
-    device const char*      dbChars        [[buffer(0)]],
-    device const uint64_t*  dbOffsets      [[buffer(1)]],
-    device const int32_t*   dbLengths      [[buffer(2)]],
-    device const int8_t*    pssm           [[buffer(3)]],
-    device int32_t*         outScores      [[buffer(4)]],
-    constant MarvMetalSwParams& params     [[buffer(5)]],
-    device const int32_t*   subjectIds     [[buffer(6)]],
-    constant const uchar*   letterTable    [[buffer(7)]],
-    device int32_t*         state          [[buffer(8)]],
-    device int32_t*         outSubjectEnds [[buffer(9)]],
-    device int32_t*         outQueryEnds   [[buffer(10)]],
-    uint threadgroup_id      [[threadgroup_position_in_grid]],
-    uint thread_in_tg        [[thread_position_in_threadgroup]],
-    uint threads_per_tg      [[threads_per_threadgroup]]
-) {
-    const uint slot = threadgroup_id * threads_per_tg + thread_in_tg;
-    if (slot >= params.numItems) return;
-    const uint listIdx = params.listOffset + slot;
-    const uint seqIdx = (params.flags & MARV_METAL_FLAG_ID_LIST) ? (uint) subjectIds[params.idsBase + listIdx] : params.indexOffset + listIdx;
-    const int32_t subjectLength = dbLengths[params.lengthsBase + seqIdx];
-    const uint64_t baseOffset = params.charsBase + (dbOffsets[params.offsetsBase + seqIdx] - ((params.flags & MARV_METAL_FLAG_ZERO_OFFSETS) ? dbOffsets[params.offsetsBase] : 0u));
-    device int32_t* H = state + params.stateBase + (uint64_t) slot * params.stateStride;
-    device int32_t* F = H + params.queryLength;
-    const MarvSwEndposResult r = marvSwEndposOne(
-        dbChars + baseOffset, subjectLength,
-        pssm + params.pssmBase, (int) params.pssmStride, (int) params.queryLength, (int) params.alphabetSize,
-        letterTable, (params.flags & MARV_METAL_FLAG_TRANSLATE) != 0,
-        params.gapOpen, params.gapExtend, H, F);
-    outScores[params.scoresBase + listIdx] = r.score;
-    outSubjectEnds[params.subjectEndsBase + listIdx] = r.subjectEndExcl;
-    outQueryEnds[params.queryEndsBase + listIdx] = r.queryEndExcl;
-}
