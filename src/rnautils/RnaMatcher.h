@@ -136,9 +136,18 @@ public:
     bool gpuForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n, s_align *out) {
         return aligner->gpuForward(dbSeqs, dbLens, n, gapOpen, gapExtend, out);
     }
-    bool gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                      int skip, int trim, s_align *out) {
-        return aligner->gpuForwardDb(ids, dbSeqs, dbLens, n, gapOpen, gapExtend, skip, trim, out);
+    bool gpuForwardDb(const int32_t *ids, size_t n, int skip, int trim, s_align *out, unsigned char *onCpu) {
+        return aligner->gpuForwardDb(ids, n, gapOpen, gapExtend, skip, trim, out, onCpu);
+    }
+    // The result getSWResult gives for a target (not the query itself) of dbLen states whose forward pass pre is
+    // rejected, without the target sequence. Returns false when getSWResult has to be called with the sequence.
+    bool getRejectedResult(unsigned int dbKey, int dbLen, const int covMode, const float covThr, const double evalThr,
+                           unsigned int alignmentMode, const s_align &pre, result_t &res) {
+        if (aligner->forwardRejected(pre, dbLen, alignmentMode, evalThr, evaluer, covMode, covThr) == false) {
+            return false;
+        }
+        res = result_t(dbKey, 0, 0.0f, 0.0f, 0.0f, DBL_MAX, 0, -1, -1, currentQuery->L, -1, -1, dbLen, "");
+        return true;
     }
 
     // need for sorting the results

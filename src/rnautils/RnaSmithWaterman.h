@@ -273,12 +273,18 @@ public:
     // --gpu-sw-mem: bytes of GPU memory for target sequences (0 = all free); set before the first GPU call
     static void gpuSetMemLimit(size_t bytes);
     // Forward pass of the current query against the n targets ids[] of the loaded GPU database (ids = positions in
-    // the loaded layout, -1 = not loaded). dbSeqs / dbLens give the same targets for the fallback kernels.
+    // the loaded layout). The targets are not read on the host. onCpu[i] is set to 1 for a target the GPU gave no
+    // usable result for (id -1, not returned, or a score the word kernel cannot hold): the caller aligns it on the
+    // CPU; out[i] is then not a valid forward pass.
     // One loaded entry holds a target for both query strands: the first state of the reverse-strand encoding, then
     // the forward-strand encoding. The GPU aligns the states of an entry without its first skip and its last trim
     // ones (forward strand: 1, 0; reverse strand: 0, 1) and reports end positions within them. Output as gpuForward.
-    bool gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                      uint8_t gapOpen, uint8_t gapExtend, int skip, int trim, s_align *out);
+    bool gpuForwardDb(const int32_t *ids, size_t n, uint8_t gapOpen, uint8_t gapExtend, int skip, int trim,
+                      s_align *out, unsigned char *onCpu);
+    // Whether ssw_align returns "no alignment" for the forward pass fwd of a target of db_length states, which it
+    // decides without reading the target.
+    bool forwardRejected(const s_align &fwd, int32_t db_length, const uint8_t alignmentMode, const double evalueThr,
+                         RnaEvalueComputation *evaluer, const int covMode, const float covThr);
     void swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
                       uint8_t gapOpen, uint8_t gapExtend, s_align *out);
 

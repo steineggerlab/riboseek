@@ -311,6 +311,25 @@ s_align RnaSmithWaterman::ssw_align_private (
 	return align;
 }
 
+// the exits of ssw_align_private that come before the target is read
+bool RnaSmithWaterman::forwardRejected(const s_align &fwd, int32_t db_length, const uint8_t alignmentMode, const double evalueThr,
+                                       RnaEvalueComputation *evaluer, const int covMode, const float covThr) {
+	if (fwd.dbEndPos1 == -1) {
+		return true;
+	}
+	if (alignmentMode != 1 && alignmentMode != 2) {
+		return false;
+	}
+	const int32_t query_length = profile->query_length;
+	const float qCov = computeCov(0, fwd.qEndPos1 + 1, query_length);
+	const float tCov = computeCov(0, fwd.dbEndPos1 + 1, db_length);
+	if (Util::hasCoverage(covThr, covMode, qCov, tCov) == false) {
+		return true;
+	}
+	const double evalue = evaluer->computeRnaEvalue(fwd.score1, query_length, profile->queryGc, profile->neffFrac, &profile->evalueCache, &profile->evalueFeatures);
+	return evalue > evalueThr;
+}
+
 template <unsigned int type>
 s_align RnaSmithWaterman::alignScoreEndPos (
 		const unsigned char *db_sequence,
@@ -2249,8 +2268,8 @@ bool RnaSmithWaterman::gpuDbLoad(char *data, size_t *offsets, int32_t *lengths, 
 #endif
 }
 
-bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                                    uint8_t gapOpen, uint8_t gapExtend, int skip, int trim, s_align *out) {
+bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, size_t n, uint8_t gapOpen, uint8_t gapExtend, int skip, int trim,
+                                    s_align *out, unsigned char *onCpu) {
 #if defined(HAVE_CUDA)
     if (rnaGpuDbMarv == NULL) {
         return false;
@@ -2329,39 +2348,13 @@ bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *con
             r.word = (res[k].score + bias >= 255) ? 1 : 0;
         }
     }
-    // not in the GPU database or not returned by the GPU: uploaded as a database of their own when there are enough
-    // of them to pay for the setup of one (gpuForward, which falls back to SWIPE if they do not fit), else the
-    // SWIPE kernel, as one batch
-    std::vector<uint32_t> missIdx;
+    // not in the GPU database, not returned by the GPU, or a score the word kernel cannot hold: left to the caller
     for (size_t t = 0; t < n; ++t) {
-        if (got[t] == 0) {
-            missIdx.push_back((uint32_t) t);
-        } else if (out[t].score1 >= (uint32_t) INT16_MAX) {
-            // a score the word kernel cannot hold: striped kernels
-            out[t] = profile->isProfile ? alignScoreEndPos<PROFILE_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0)
-                                        : alignScoreEndPos<SEQ_SEQ>(dbSeqs[t], dbLens[t], gapOpen, gapExtend, 0);
-        }
-    }
-    if (missIdx.empty() == false) {
-        std::vector<const unsigned char *> missSeq(missIdx.size());
-        std::vector<int32_t> missLen(missIdx.size());
-        std::vector<s_align> missOut(missIdx.size());
-        for (size_t m = 0; m < missIdx.size(); ++m) {
-            missSeq[m] = dbSeqs[missIdx[m]];
-            missLen[m] = dbLens[missIdx[m]];
-        }
-        const size_t gpuMissMin = 4096;
-        if (missIdx.size() < gpuMissMin
-            || gpuForward(missSeq.data(), missLen.data(), missIdx.size(), gapOpen, gapExtend, missOut.data()) == false) {
-            swipeForward(missSeq.data(), missLen.data(), missIdx.size(), gapOpen, gapExtend, missOut.data());
-        }
-        for (size_t m = 0; m < missIdx.size(); ++m) {
-            out[missIdx[m]] = missOut[m];
-        }
+        onCpu[t] = (got[t] == 0 || out[t].score1 >= (uint32_t) INT16_MAX) ? 1 : 0;
     }
     return true;
 #else
-    (void) ids; (void) dbSeqs; (void) dbLens; (void) n; (void) gapOpen; (void) gapExtend; (void) skip; (void) trim; (void) out;
+    (void) ids; (void) n; (void) gapOpen; (void) gapExtend; (void) skip; (void) trim; (void) out; (void) onCpu;
     return false;
 #endif
 }
