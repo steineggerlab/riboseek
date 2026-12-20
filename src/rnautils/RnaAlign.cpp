@@ -299,14 +299,6 @@ int rnaalign(int argc, const char **argv, const Command &command) {
     std::vector<size_t> gpuOffsets;
     std::vector<int32_t> gpuLengths;
     bool gpuDb = false;
-    unsigned char gpuHeadLetters[4], gpuTailLetters[4];
-    {
-        const char *heads = "BJOU", *tails = "TVWY";
-        for (int c = 0; c < 4; c++) {
-            gpuHeadLetters[c] = subMat.aa2num[static_cast<int>(heads[c])];
-            gpuTailLetters[c] = subMat.aa2num[static_cast<int>(tails[c])];
-        }
-    }
     RnaSmithWaterman::gpuSetMemLimit((size_t) par.gpuSwMem << 20);
     if (gpuSw != 0 && iterations == 1) {
         Timer gpuTimer;
@@ -343,13 +335,6 @@ int rnaalign(int argc, const char **argv, const Command &command) {
         const size_t gpuHit = gpuTargets.size();
         // encoded length of each target; 0 = cannot share one copy between the strands
         std::vector<int32_t> codeLen(gpuTargets.size(), 0);
-        bool special[256];
-        memset(special, 0, sizeof(special));
-        for (int c = 0; c < 4; c++) {
-            special[gpuHeadLetters[c]] = true;
-            special[gpuTailLetters[c]] = true;
-        }
-        special[subMat.aa2num[static_cast<int>('X')]] = true;
 #pragma omp parallel num_threads(threads)
         {
             unsigned int thread_idx = 0;
@@ -372,13 +357,9 @@ int rnaalign(int argc, const char **argv, const Command &command) {
                 }
                 fwd.assign(seq.numSequence, seq.numSequence + L);
                 dinucEncodeReverse(&seq);
-                bool clean = (seq.L == L) && memcmp(seq.numSequence + 1, fwd.data(), L - 1) == 0;
-                clean = clean && special[fwd[L - 1]] && fwd[L - 1] != subMat.aa2num[static_cast<int>('X')];
-                clean = clean && special[seq.numSequence[0]] && seq.numSequence[0] != subMat.aa2num[static_cast<int>('X')];
-                for (int p = 0; clean && p < L - 1; p++) {
-                    clean = (special[fwd[p]] == false);
-                }
-                if (clean) {
+                // one copy for both strands: the reverse-strand encoding is the forward one moved by a state, with its
+                // own first state. The GPU aligns each strand to its own L of the L + 1 stored states (gpuForwardDb).
+                if (seq.L == L && memcmp(seq.numSequence + 1, fwd.data(), L - 1) == 0) {
                     codeLen[c] = L + 1;
                 }
             }
@@ -559,7 +540,7 @@ int rnaalign(int argc, const char **argv, const Command &command) {
                                     preLen.push_back(preSeq.L);
                                     preBuf.insert(preBuf.end(), preSeq.numSequence, preSeq.numSequence + preSeq.L);
                                     if (preGidAll) {
-                                        // -1: not in the GPU database (ambiguous bases), striped kernel
+                                        // -1: not in the GPU database, aligned as a batch of their own
                                         int32_t gid = -1;
                                         std::vector<unsigned int>::const_iterator it = std::lower_bound(gpuTargets.begin(), gpuTargets.end(), (unsigned int) preId);
                                         if (it != gpuTargets.end() && *it == preId && gpuLengths[gpuRank[it - gpuTargets.begin()]] == preSeq.L + 1) {
@@ -580,7 +561,7 @@ int rnaalign(int argc, const char **argv, const Command &command) {
                             if (gpuSw == 0) {
                                 matcher.swipeForward(prePtr.data(), preLen.data(), preOff.size(), preOut.data());
                             } else if (preGidAll && matcher.gpuForwardDb(preGid.data(), prePtr.data(), preLen.data(), preOff.size(),
-                                                                         reverse ? gpuTailLetters : gpuHeadLetters, 4, reverse ? 0 : 1, preOut.data())) {
+                                                                         reverse ? 0 : 1, reverse ? 1 : 0, preOut.data())) {
                                 // scored against the database loaded once
                             } else if (matcher.gpuForward(prePtr.data(), preLen.data(), preOff.size(), preOut.data()) == false) {
                                 Debug(Debug::ERROR) << "--gpu-sw needs a riboseek built with CUDA or Metal\n";

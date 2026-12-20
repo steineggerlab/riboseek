@@ -273,13 +273,12 @@ public:
     // --gpu-sw-mem: bytes of GPU memory for target sequences (0 = all free); set before the first GPU call
     static void gpuSetMemLimit(size_t bytes);
     // Forward pass of the current query against the n targets ids[] of the loaded GPU database (ids = positions in
-    // the loaded layout, -1 = not loaded: striped). dbSeqs / dbLens give the same targets for the striped fallback.
-    // maskLetters[nMask]: target states this query must not align to (scored far below any gap); endShift is
-    // subtracted from the target end positions the GPU reports. Both serve the single-copy layout in which one
-    // loaded entry holds a target for both query strands. Output as gpuForward.
+    // the loaded layout, -1 = not loaded). dbSeqs / dbLens give the same targets for the fallback kernels.
+    // One loaded entry holds a target for both query strands: the first state of the reverse-strand encoding, then
+    // the forward-strand encoding. The GPU aligns the states of an entry without its first skip and its last trim
+    // ones (forward strand: 1, 0; reverse strand: 0, 1) and reports end positions within them. Output as gpuForward.
     bool gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                      uint8_t gapOpen, uint8_t gapExtend, const unsigned char *maskLetters, int nMask, int endShift,
-                      s_align *out);
+                      uint8_t gapOpen, uint8_t gapExtend, int skip, int trim, s_align *out);
     void swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
                       uint8_t gapOpen, uint8_t gapExtend, s_align *out);
 

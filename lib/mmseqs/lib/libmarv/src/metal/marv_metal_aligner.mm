@@ -411,6 +411,8 @@ private:
         params.gapExtend = gapArgs.gapextendscore;
         params.numTiles = layout.numTiles;
         params.lastLane = (L - 1 - (layout.numTiles - 1) * 32u * layout.regs) / layout.regs;
+        params.subjectSkip = (uint32_t) in.subjectSkip;
+        params.subjectTrim = (uint32_t) in.subjectTrim;
         params.charsBase = resolveOrThrow(in.d_subjects, "subject data");
         const size_t offBytes = resolveOrThrow(offsets, "subject offsets");
         if (offBytes % sizeof(size_t)) throw std::runtime_error("libmarv/Metal: misaligned subject offsets");

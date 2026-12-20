@@ -41,6 +41,8 @@ struct MarvMetalSwParams {
     int32_t  gapExtend;    // negative
     uint32_t numTiles;
     uint32_t lastLane;     // last lane of the last tile that holds query columns
+    uint32_t subjectSkip;  // view of every subject: letters left out at its start
+    uint32_t subjectTrim;  // and at its end
     uint64_t charsBase;
     uint64_t offsetsBase;
     uint64_t lengthsBase;

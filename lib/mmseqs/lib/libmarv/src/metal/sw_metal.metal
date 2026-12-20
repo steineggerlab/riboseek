@@ -30,8 +30,9 @@ kernel void sw_endpos(
     // the database is sorted by length: longest subjects first, so that none of them is left running alone at the end
     const uint listIdx = params.listOffset + (params.numItems - 1 - slot);
     const uint seqIdx = (params.flags & MARV_METAL_FLAG_ID_LIST) ? (uint) subjectIds[params.idsBase + listIdx] : params.indexOffset + listIdx;
-    const int subjectLength = dbLengths[params.lengthsBase + seqIdx];
-    device const uchar* subject = dbChars + params.charsBase
+    // the view of the stored subject: without subjectSkip letters at its start and subjectTrim letters at its end
+    const int subjectLength = max(dbLengths[params.lengthsBase + seqIdx] - (int) (params.subjectSkip + params.subjectTrim), 0);
+    device const uchar* subject = dbChars + params.charsBase + params.subjectSkip
         + (dbOffsets[params.offsetsBase + seqIdx] - ((params.flags & MARV_METAL_FLAG_ZERO_OFFSETS) ? dbOffsets[params.offsetsBase] : 0u));
     const bool translate = (params.flags & MARV_METAL_FLAG_TRANSLATE) != 0;
     const ushort clampLetter = (ushort) (params.alphabetSize - 1);

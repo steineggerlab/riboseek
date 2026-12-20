@@ -2250,8 +2250,7 @@ bool RnaSmithWaterman::gpuDbLoad(char *data, size_t *offsets, int32_t *lengths, 
 }
 
 bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                                    uint8_t gapOpen, uint8_t gapExtend, const unsigned char *maskLetters, int nMask,
-                                    int endShift, s_align *out) {
+                                    uint8_t gapOpen, uint8_t gapExtend, int skip, int trim, s_align *out) {
 #if defined(HAVE_CUDA)
     if (rnaGpuDbMarv == NULL) {
         return false;
@@ -2270,12 +2269,6 @@ bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *con
                 v = profile->mat[a * A + profile->query_sequence[i]] + profile->composition_bias[i];
             }
             pssm[(size_t) a * qlen + i] = (int8_t) v;
-        }
-    }
-    // states this query's strand never meets in its own encoding of a target: no local alignment can use them
-    for (int m = 0; m < nMask; ++m) {
-        if (maskLetters[m] < A) {
-            memset(pssm.data() + (size_t) maskLetters[m] * qlen, -100, qlen);
         }
     }
     // (database id, slot of this call), by id; a target listed twice is scored once
@@ -2303,7 +2296,7 @@ bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *con
         std::lock_guard<std::mutex> lock(rnaGpuForwardMutex);
         Marv::Stats st = rnaGpuDbMarv->search_scoreEndpos(res.data(), query.data(), qlen, pssm.data(), (int) subset.size(),
                                                           Marv::SMITH_WATERMAN_ENDPOS, -(int) gapOpen, -(int) gapExtend,
-                                                          true, true, &subset);
+                                                          true, true, &subset, skip, trim);
         found = st.results;
     }
     for (size_t i = 0; i < n; ++i) {
@@ -2330,7 +2323,7 @@ bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *con
             }
             s_align &r = out[t];
             r.score1 = res[k].score;
-            r.dbEndPos1 = res[k].dbEndPos - endShift;
+            r.dbEndPos1 = res[k].dbEndPos;
             r.qEndPos1 = res[k].qEndPos;
             // the striped byte kernel gives up at score + bias >= 255 and the word kernel takes over
             r.word = (res[k].score + bias >= 255) ? 1 : 0;
@@ -2368,7 +2361,7 @@ bool RnaSmithWaterman::gpuForwardDb(const int32_t *ids, const unsigned char *con
     }
     return true;
 #else
-    (void) ids; (void) dbSeqs; (void) dbLens; (void) n; (void) gapOpen; (void) gapExtend; (void) out;
+    (void) ids; (void) dbSeqs; (void) dbLens; (void) n; (void) gapOpen; (void) gapExtend; (void) skip; (void) trim; (void) out;
     return false;
 #endif
 }

@@ -290,7 +290,9 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     bool /*int8IsAllowed*/,
     bool handleOverflows,
     std::vector<libmarv::ReferenceIdT>* subsetIdsPtr, //nullptr if unused
-    SearchWorkspaceCache* workspaceCache = nullptr //keeps the search workspace between calls
+    SearchWorkspaceCache* workspaceCache = nullptr, //keeps the search workspace between calls
+    int subjectSkip = 0, //view of the stored subjects, see Marv::search_scoreEndpos
+    int subjectTrim = 0
 ){
     const std::vector<int>& deviceIds = gpuDatabase.getDeviceIds();
     
@@ -350,6 +352,8 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     }
     libmarv::ScoreEndposSearch& scoreEndposSearch = (workspaceCache == nullptr)
         ? *ownedSearch : workspaceCache->acquireEndpos(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    scoreEndposSearch.subjectSkip = subjectSkip;
+    scoreEndposSearch.subjectTrim = subjectTrim;
 
 
     auto overflowSettings = libmarv::OverflowSettings::withoutOverflowCorrection();
@@ -890,7 +894,9 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
     int gex,
     bool int8IsAllowed,
     bool handleOverflows,
-    std::vector<std::int32_t>* subsetIdsPtr_ //nullptr if unused
+    std::vector<std::int32_t>* subsetIdsPtr_, //nullptr if unused
+    int subjectSkip,
+    int subjectTrim
 ){
     libmarv::GpuDatabase* const gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
     libmarv::ScanType scanType = mapCswScanType(alignmentType);
@@ -898,6 +904,10 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
     static_assert(std::is_same_v<libmarv::ReferenceIdT, std::int32_t>);
     std::vector<libmarv::ReferenceIdT>* subsetIdsPtr = reinterpret_cast<std::vector<libmarv::ReferenceIdT>*>(subsetIdsPtr_);
     const int numQueries = queries.size();
+    if((subjectSkip != 0 || subjectTrim != 0)
+        && (scanType != libmarv::ScanType::SW_Endpos || subjectSkip < 0 || subjectSkip > 3 || subjectTrim < 0)){
+        throw std::runtime_error("subject views need the Smith-Waterman end position search, a skip of 0..3 and a trim >= 0");
+    }
 
     std::vector<std::string_view> queryViews(numQueries);
     for(int i = 0; i < numQueries; i++){
@@ -915,7 +925,9 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
         int8IsAllowed,
         handleOverflows,
         subsetIdsPtr,
-        static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)
+        static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr),
+        subjectSkip,
+        subjectTrim
     );
 
     std::vector<Marv::Stats> marvStatsVector = convertSearchResultToMarvResults(
@@ -940,14 +952,16 @@ Marv::Stats Marv::search_scoreEndpos(
     int gex,
     bool int8IsAllowed,
     bool handleOverflows,
-    std::vector<std::int32_t>* subsetIdsPtr_ //nullptr if unused
+    std::vector<std::int32_t>* subsetIdsPtr_, //nullptr if unused
+    int subjectSkip,
+    int subjectTrim
 ){
     auto statsvector = search_scoreEndpos(
         results,
         std::vector<const char*>{query},
         std::vector<int>{queryLength},
         std::vector<int8_t*>{queryPssm}, 
-        topNSize, alignmentType, gop, gex, int8IsAllowed, handleOverflows, subsetIdsPtr_
+        topNSize, alignmentType, gop, gex, int8IsAllowed, handleOverflows, subsetIdsPtr_, subjectSkip, subjectTrim
     );
     return statsvector[0];
 }

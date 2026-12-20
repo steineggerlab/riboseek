@@ -137,8 +137,8 @@ public:
         return aligner->gpuForward(dbSeqs, dbLens, n, gapOpen, gapExtend, out);
     }
     bool gpuForwardDb(const int32_t *ids, const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
-                      const unsigned char *maskLetters, int nMask, int endShift, s_align *out) {
-        return aligner->gpuForwardDb(ids, dbSeqs, dbLens, n, gapOpen, gapExtend, maskLetters, nMask, endShift, out);
+                      int skip, int trim, s_align *out) {
+        return aligner->gpuForwardDb(ids, dbSeqs, dbLens, n, gapOpen, gapExtend, skip, trim, out);
     }
 
     // need for sorting the results

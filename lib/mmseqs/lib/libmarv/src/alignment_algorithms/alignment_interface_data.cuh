@@ -51,6 +51,10 @@ struct OneToAllInputDataPSSM{
         int maximumSubjectLength{};
         PositionsIterator indexIndirection = PositionsIterator::fromCountingIterator(0);
         const unsigned char* letterTranslation{}; //optional, maps stored bytes to alphabet codes (Metal and SIMD backends)
+        //view of every stored subject (Smith-Waterman end position kernels): the first subjectSkip (0..3) and the
+        //last subjectTrim letters are not aligned, and subject positions are reported within the view.
+        int subjectSkip{};
+        int subjectTrim{};
     };
 
     enum class AlignmentAlgorithmE{

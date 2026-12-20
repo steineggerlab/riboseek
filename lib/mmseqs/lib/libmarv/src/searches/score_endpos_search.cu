@@ -462,6 +462,8 @@ void ScoreEndposSearch::forEachCallback(cuda::std::span<GpuDatabase::CallbackInp
                     inputData.numAlignments = numInPass;
                     inputData.maximumSubjectLength = callbackInput[gpu].sequenceLengthUpperBound;
                     inputData.indexIndirection = d_selectedPositions;
+                    inputData.subjectSkip = subjectSkip;
+                    inputData.subjectTrim = subjectTrim;
 
                     if(standardAlignerPerGpu[gpu]->isSingleTile(inputData)){
                         standardAlignerPerGpu[gpu]->scoreEndPos_singleTile(
@@ -661,6 +663,8 @@ void ScoreEndposSearch::forEachCallback(cuda::std::span<GpuDatabase::CallbackInp
                                 inputData.numAlignments = numOverflows;
                                 inputData.maximumSubjectLength = callbackInput[gpu].sequenceLengthUpperBound;
                                 inputData.indexIndirection = d_overflowPositionsIterator;
+                                inputData.subjectSkip = subjectSkip;
+                                inputData.subjectTrim = subjectTrim;
 
                                 if(overflowSettings.overflowAlignersScoreWithEndpos[gpu]->isSingleTile(inputData)){
                                     overflowSettings.overflowAlignersScoreWithEndpos[gpu]->scoreEndPos_singleTile(

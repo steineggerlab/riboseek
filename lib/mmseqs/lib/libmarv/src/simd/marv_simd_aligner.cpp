@@ -549,7 +549,9 @@ private:
             std::vector<int> H(L), F(L);
             #pragma omp for schedule(dynamic, 16)
             for (int i = 0; i < n; i++) {
-                const MarvSwEndposResult r = marvSwEndposOne((const char*) in.getSubject(i), in.getSubjectLength(i), raw,
+                // the view of the stored subject, see OneToAllInputDataPSSM
+                const int viewLength = std::max((int) in.getSubjectLength(i) - in.subjectSkip - in.subjectTrim, 0);
+                const MarvSwEndposResult r = marvSwEndposOne((const char*) in.getSubject(i) + in.subjectSkip, viewLength, raw,
                     pssm.columnstride, L, pssm.alphabetSize, table, table != nullptr,
                     gapArgs.gapopenscore, gapArgs.gapextendscore, H.data(), F.data());
                 scores[i] = r.score;

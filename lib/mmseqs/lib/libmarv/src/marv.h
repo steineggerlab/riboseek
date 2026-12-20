@@ -122,7 +122,12 @@ public:
         int gex,
         bool int8IsAllowed, // allow alignments in 8-bit precision. automatic fallback to greater precision if 8-bit is not available
         bool handleOverflows, // recompute overflows (currently this means retry 8-bit alignments with 16-bit)
-        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr //. dont search full database, but only the db sequences with subsetids. nullptr if unused
+        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr, //. dont search full database, but only the db sequences with subsetids. nullptr if unused
+        // View of every stored target (SMITH_WATERMAN_ENDPOS only): the first subjectSkip (0..3)
+        // and the last subjectTrim letters of a target are not aligned, and dbEndPos is a position in the view.
+        // One stored copy of a target can so be searched as two sequences that differ at their ends.
+        int subjectSkip = 0,
+        int subjectTrim = 0
     );
 
     Marv::Stats search_scoreEndpos(
@@ -136,7 +141,9 @@ public:
         int gex,
         bool int8IsAllowed,
         bool handleOverflows,
-        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr //nullptr if unused
+        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr, //nullptr if unused
+        int subjectSkip = 0, // see the overload above
+        int subjectTrim = 0
     );
 
     /*
