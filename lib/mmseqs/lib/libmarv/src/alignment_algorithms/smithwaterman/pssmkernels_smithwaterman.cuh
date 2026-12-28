@@ -28,6 +28,31 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
 
 
 
+
+//Letters [4*wordIndex, 4*wordIndex+4) of the view of a stored subject that starts `skip` (0..3) letters after its first
+//letter and holds viewLength letters. The words are read where they are stored, so the reads keep their 4-byte alignment;
+//letters behind the view become badLetter, as the padding of a stored subject.
+__device__ __forceinline__
+char4 loadSubjectViewWord(const char4* words, int wordIndex, int skip, int viewLength, int storedWords, int badLetter){
+    unsigned int a;
+    memcpy(&a, &words[wordIndex], sizeof(unsigned int));
+    if(skip != 0){
+        unsigned int b = 0;
+        if(wordIndex + 1 < storedWords){
+            memcpy(&b, &words[wordIndex + 1], sizeof(unsigned int));
+        }
+        a = (a >> (8 * skip)) | (b << (32 - 8 * skip));
+    }
+    const int valid = viewLength - 4 * wordIndex;
+    if(valid < 4){
+        const unsigned int keep = (1u << (8 * valid)) - 1u;
+        a = (a & keep) | ((0x01010101u * (unsigned int)badLetter) & ~keep);
+    }
+    char4 result;
+    memcpy(&result, &a, sizeof(unsigned int));
+    return result;
+}
+
 template<
     class ScoreType,
     int blocksize, 
@@ -113,6 +138,10 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_singletile(
 
     const SequenceLengthT queryLength = inputData.getQueryLength();
     const int numAlignments = inputData.getNumAlignments();
+    //view of the stored subjects, see OneToAllInputDataPSSM
+    const int subjectSkip = inputData.subjectSkip;
+    const int subjectTrim = inputData.subjectTrim;
+    const bool subjectViewActive = (subjectSkip | subjectTrim) != 0;
     for(int alignmentId = groupIdInGrid; alignmentId < numAlignments; alignmentId += numGroupsInGrid){
 
         ScoreType scoresF[numItems]{};
@@ -164,7 +193,12 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_singletile(
             // }
         };
 
-        SequenceLengthT subjectLength = inputData.getSubjectLength(alignmentId);
+        const SequenceLengthT storedSubjectLength = inputData.getSubjectLength(alignmentId);
+        const int storedSubjectWords = SDIV(storedSubjectLength, 4);
+        SequenceLengthT subjectLength = storedSubjectLength;
+        if(subjectViewActive){
+            subjectLength = storedSubjectLength > subjectSkip + subjectTrim ? storedSubjectLength - subjectSkip - subjectTrim : 0;
+        }
         const int8_t* subjectData = inputData.getSubject(alignmentId);
         const char4* groupSubjectChar4 = reinterpret_cast<const char4*>(subjectData);
 
@@ -175,7 +209,11 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_singletile(
 
         auto loadNext4Letters = [&](){
             if(subjectLoadOffset < loadOffsetLimit){
-                current4Letters = makeCaseInsensitive4(groupSubjectChar4[subjectLoadOffset]);
+                if(subjectViewActive){
+                    current4Letters = makeCaseInsensitive4(loadSubjectViewWord(groupSubjectChar4, subjectLoadOffset, subjectSkip, subjectLength, storedSubjectWords, badLetter));
+                }else{
+                    current4Letters = makeCaseInsensitive4(groupSubjectChar4[subjectLoadOffset]);
+                }
                 subjectLoadOffset += group.size();
             }else{
                 current4Letters = makeCaseInsensitive4(make_char4(badLetter, badLetter, badLetter, badLetter));
@@ -504,11 +542,14 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_singletile(
                     myQueryEndInclusive,
                     mySubjectEndInclusive);
                 const int3 maxPacked = compatibility::group_reduce(group, packed, [](int3 l, int3 r){
-                    if(l.x > r.x){
-                        return l;
-                    }else{
-                        return r;
+                    // ties: smaller subject end, then smaller query end (as riboseek's striped kernel)
+                    if(l.x != r.x){
+                        return l.x > r.x ? l : r;
                     }
+                    if(l.z != r.z){
+                        return l.z < r.z ? l : r;
+                    }
+                    return l.y <= r.y ? l : r;
                 });
 
                 const int alignmentScore = maxPacked.x;
@@ -646,6 +687,10 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
 
     const SequenceLengthT queryLength = inputData.getQueryLength();
     const int numAlignments = inputData.getNumAlignments();
+    //view of the stored subjects, see OneToAllInputDataPSSM
+    const int subjectSkip = inputData.subjectSkip;
+    const int subjectTrim = inputData.subjectTrim;
+    const bool subjectViewActive = (subjectSkip | subjectTrim) != 0;
     const int numAlignmentsRounded = SDIV(numAlignments, numGroupsPerBlock) * numGroupsPerBlock;
     const int numTiles = SDIV(queryLength, groupsize * numItems);
 
@@ -707,6 +752,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
         };
 
         SequenceLengthT subjectLength = 0;
+        int storedSubjectWords = 0;
         const char4* groupSubjectChar4 = nullptr;
         int loadOffsetLimit = 0;
         int subjectLoadOffset = 0;
@@ -717,7 +763,11 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
 
         auto loadNext4Letters = [&](){
             if(subjectLoadOffset < loadOffsetLimit){
-                current4Letters = makeCaseInsensitive4(groupSubjectChar4[subjectLoadOffset]);
+                if(subjectViewActive){
+                    current4Letters = makeCaseInsensitive4(loadSubjectViewWord(groupSubjectChar4, subjectLoadOffset, subjectSkip, subjectLength, storedSubjectWords, badLetter));
+                }else{
+                    current4Letters = makeCaseInsensitive4(groupSubjectChar4[subjectLoadOffset]);
+                }
                 subjectLoadOffset += group.size();
             }else{
                 current4Letters = makeCaseInsensitive4(make_char4(badLetter, badLetter, badLetter, badLetter));
@@ -774,7 +824,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
             scoresM[0] = MathOps::add_max_relu(scoreDiag, fooArray[0], MathOps::max(E, scoresF[0]));
             scoreDiag = upTempScore;
             if constexpr (withEndPosition){
-                if(maxObserved < scoresM[0]){
+                if(maxObserved < scoresM[0] || (maxObserved == scoresM[0] && row < positionOfMaxObserved_y)){
                     maxObserved = scoresM[0];
                     positionOfMaxObserved_tileNr = tileNr;
                     positionOfMaxObserved_itemIndex = 0;
@@ -793,7 +843,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                 scoresM[k] = MathOps::add_max_relu(scoreDiag, fooArray[k], MathOps::max(E, scoresF[k]));
                 scoreDiag = upTempScore;
                 if constexpr (withEndPosition){
-                    if(maxObserved < scoresM[k]){
+                    if(maxObserved < scoresM[k] || (maxObserved == scoresM[k] && row < positionOfMaxObserved_y)){
                         maxObserved = scoresM[k];
                         positionOfMaxObserved_tileNr = tileNr;
                         positionOfMaxObserved_itemIndex = k;
@@ -817,7 +867,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     scoresM[4*i + k] = MathOps::add_max_relu(scoreDiag, fooArray[k], MathOps::max(E, scoresF[4*i + k]));
                     scoreDiag = upTempScore;
                     if constexpr (withEndPosition){
-                        if(maxObserved < scoresM[4*i + k]){
+                        if(maxObserved < scoresM[4*i + k] || (maxObserved == scoresM[4*i + k] && row < positionOfMaxObserved_y)){
                             maxObserved = scoresM[4*i + k];
                             positionOfMaxObserved_tileNr = tileNr;
                             positionOfMaxObserved_itemIndex = 4*i + k;
@@ -853,7 +903,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
             ScoreType tempM = scoresM[0];
             scoresM[0] = MathOps::add_max_relu(scoreDiag, fooArray[0], MathOps::max(E, scoresF[0]));
             if constexpr (withEndPosition){
-                if(maxObserved < scoresM[0]){
+                if(maxObserved < scoresM[0] || (maxObserved == scoresM[0] && row < positionOfMaxObserved_y)){
                     maxObserved = scoresM[0];
                     positionOfMaxObserved_tileNr = tileNr;
                     positionOfMaxObserved_itemIndex = 0;
@@ -871,7 +921,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                 tempM = scoresM[i];
                 scoresM[i] = MathOps::add_max_relu(scoreDiag, fooArray[i], MathOps::max(E, scoresF[i]));
                 if constexpr (withEndPosition){
-                    if(maxObserved < scoresM[i]){
+                    if(maxObserved < scoresM[i] || (maxObserved == scoresM[i] && row < positionOfMaxObserved_y)){
                         maxObserved = scoresM[i];
                         positionOfMaxObserved_tileNr = tileNr;
                         positionOfMaxObserved_itemIndex = i;
@@ -896,7 +946,7 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     tempM = scoresM[index];
                     scoresM[index] = MathOps::add_max_relu(scoreDiag, fooArray[i], MathOps::max(E, scoresF[index]));
                     if constexpr (withEndPosition){
-                        if(maxObserved < scoresM[index]){
+                        if(maxObserved < scoresM[index] || (maxObserved == scoresM[index] && row < positionOfMaxObserved_y)){
                             maxObserved = scoresM[index];
                             positionOfMaxObserved_tileNr = tileNr;
                             positionOfMaxObserved_itemIndex = index;
@@ -1005,6 +1055,10 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
 
                 const int8_t* subjectData = inputData.getSubject(alignmentId);
                 subjectLength = inputData.getSubjectLength(alignmentId);
+                storedSubjectWords = SDIV(subjectLength, 4);
+                if(subjectViewActive){
+                    subjectLength = subjectLength > subjectSkip + subjectTrim ? subjectLength - subjectSkip - subjectTrim : 0;
+                }
                 groupSubjectChar4 = reinterpret_cast<const char4*>(subjectData);
                 clearOutOfTileTempStorage(subjectLength);
 
@@ -1389,11 +1443,14 @@ void amino_gpu_localAlignmentKernel_affinegap_floatOrInt_pssm_multitile(
                     myQueryEndInclusive,
                     mySubjectEndInclusive);
                 const int3 maxPacked = compatibility::group_reduce(group, packed, [](int3 l, int3 r){
-                    if(l.x > r.x){
-                        return l;
-                    }else{
-                        return r;
+                    // ties: smaller subject end, then smaller query end (as riboseek's striped kernel)
+                    if(l.x != r.x){
+                        return l.x > r.x ? l : r;
                     }
+                    if(l.z != r.z){
+                        return l.z < r.z ? l : r;
+                    }
+                    return l.y <= r.y ? l : r;
                 });
 
                 const int alignmentScore = maxPacked.x;

@@ -18,6 +18,7 @@
 #include "RnaMatcher.h"
 #include "DinucleotideMapping.h"
 #include "TargetGcStat.h"
+#include "Timer.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -275,6 +276,162 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
     size_t alignmentsNum = 0;
     size_t totalPassedNum = 0;
+    // --gpu-sw: forward pass (score and end positions) of all hits of a query on the GPU, handed to getSWResult, which
+    // then skips its own striped forward pass. 0 off (on the CPU, see --swipe), 1 on
+    const int gpuSw = par.gpuSw;
+    // --swipe: the same on the CPU with the SWIPE kernel, several targets per SIMD register
+    const int swipeMode = (gpuSw != 0) ? gpuSw : par.swipe;
+    // hits and residues of one batch: the GPU takes the whole hit list of a query at once, the CPU kernel cache-sized blocks
+    const size_t preMaxHits = (gpuSw != 0) ? 262144 : 4096;
+    const size_t preMaxRes = (gpuSw != 0) ? ((size_t) 256 << 20) : ((size_t) 8 << 20);
+
+    // --gpu-sw: the targets of all hit lists are uploaded to the GPU once (as the MMseqs2 GPU prefilter loads its
+    // database once) and every query is scored against its own hits as a subset of that database. Without it each
+    // query uploads its own hit list.
+    // One copy serves both query strands. A forward query reads a target as f[0..L-1] (pairs (s_i, s_i+1), the last
+    // one a tail state); a reverse query reads it shifted by one, h f[0..L-2], with a head state h in front. The
+    // loaded entry is h f[0..L-1], and the GPU aligns each strand to its own L of these L + 1 states.
+    // A loaded target is not read from the target database again unless its forward pass is accepted: its length
+    // comes from the loaded entry and its score from the GPU.
+    std::vector<unsigned int> gpuTargets;   // target ids of the loaded entries, ascending
+    std::vector<int32_t> gpuRank;           // gpuTargets[i] is entry gpuRank[i] of the GPU database
+    std::vector<char> gpuData;
+    std::vector<size_t> gpuOffsets;
+    std::vector<int32_t> gpuLengths;
+    bool gpuDb = false;
+    RnaSmithWaterman::gpuSetMemLimit((size_t) par.gpuSwMem << 20);
+    if (gpuSw != 0 && iterations == 1) {
+        Timer gpuTimer;
+#pragma omp parallel num_threads(threads)
+        {
+            unsigned int thread_idx = 0;
+#ifdef OPENMP
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+            char keyBuffer[255 + 1];
+            std::vector<unsigned int> mine;
+#pragma omp for schedule(dynamic, 5) nowait
+            for (size_t id = 0; id < dbSize; id++) {
+                char *scan = prefdbr.getData(id, thread_idx);
+                while (*scan != '\0') {
+                    Util::parseKey(scan, keyBuffer);
+                    const unsigned int key = (unsigned int) strtoul(keyBuffer, NULL, 10);
+                    scan = Util::skipLine(scan);
+                    const size_t tId = tdbr->getId(key);
+                    if (tId != UINT_MAX) {
+                        mine.push_back((unsigned int) tId);
+                    }
+                }
+                if (mine.size() > (1u << 22)) {
+                    std::sort(mine.begin(), mine.end());
+                    mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+                }
+            }
+#pragma omp critical
+            gpuTargets.insert(gpuTargets.end(), mine.begin(), mine.end());
+        }
+        std::sort(gpuTargets.begin(), gpuTargets.end());
+        gpuTargets.erase(std::unique(gpuTargets.begin(), gpuTargets.end()), gpuTargets.end());
+        const size_t gpuHit = gpuTargets.size();
+        // encoded length of each target; 0 = cannot share one copy between the strands
+        std::vector<int32_t> codeLen(gpuTargets.size(), 0);
+#pragma omp parallel num_threads(threads)
+        {
+            unsigned int thread_idx = 0;
+#ifdef OPENMP
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+            Sequence seq(maxSeqLen, targetSeqType, &subMat, 0, false, compBiasCorrection);
+            std::vector<unsigned char> fwd;
+#pragma omp for schedule(dynamic, 256)
+            for (size_t c = 0; c < gpuTargets.size(); c++) {
+                const size_t tId = gpuTargets[c];
+                char *seqData = tdbr->getData(tId, thread_idx);
+                if (seqData == NULL) {
+                    continue;
+                }
+                seq.mapSequence(tId, tdbr->getDbKey(tId), seqData, tdbr->getSeqLen(tId));
+                const int L = seq.L;
+                if (L < 2) {
+                    continue;
+                }
+                fwd.assign(seq.numSequence, seq.numSequence + L);
+                dinucEncodeReverse(&seq);
+                // one copy for both strands: the reverse-strand encoding is the forward one moved by a state, with its
+                // own first state. The GPU aligns each strand to its own L of the L + 1 stored states (gpuForwardDb).
+                if (seq.L == L && memcmp(seq.numSequence + 1, fwd.data(), L - 1) == 0) {
+                    codeLen[c] = L + 1;
+                }
+            }
+        }
+        // libmarv layout: by increasing length, each target padded to a multiple of 4
+        {
+            size_t kept = 0;
+            for (size_t c = 0; c < gpuTargets.size(); c++) {
+                if (codeLen[c] > 0) {
+                    gpuTargets[kept] = gpuTargets[c];
+                    codeLen[kept] = codeLen[c];
+                    kept++;
+                }
+            }
+            gpuTargets.resize(kept);
+            codeLen.resize(kept);
+        }
+        const size_t gpuN = gpuTargets.size();
+        std::vector<uint32_t> order(gpuN);
+        for (size_t c = 0; c < gpuN; c++) {
+            order[c] = c;
+        }
+        struct ShorterFirst {
+            const int32_t *len;
+            bool operator()(uint32_t a, uint32_t b) const { return len[a] < len[b] || (len[a] == len[b] && a < b); }
+        } shorterFirst = {codeLen.data()};
+        std::sort(order.begin(), order.end(), shorterFirst);
+        gpuRank.resize(gpuN);
+        gpuOffsets.resize(gpuN + 1);
+        gpuLengths.resize(gpuN);
+        size_t gpuTotal = 0;
+        for (size_t r = 0; r < gpuN; r++) {
+            gpuRank[order[r]] = (int32_t) r;
+            gpuOffsets[r] = gpuTotal;
+            gpuLengths[r] = codeLen[order[r]];
+            gpuTotal += ((size_t) gpuLengths[r] + 3) / 4 * 4;
+        }
+        gpuOffsets[gpuN] = gpuTotal;
+        // room for the host copy and the copy on the GPU (which may share the system memory)
+        if (gpuN > 0 && gpuN < (size_t) INT_MAX && gpuTotal < Util::getTotalSystemMemory() / 4) {
+            gpuData.assign(gpuTotal + 16, (char) (subMat.alphabetSize - 1));
+#pragma omp parallel num_threads(threads)
+            {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                Sequence seq(maxSeqLen, targetSeqType, &subMat, 0, false, compBiasCorrection);
+#pragma omp for schedule(dynamic, 256)
+                for (size_t c = 0; c < gpuN; c++) {
+                    const size_t tId = gpuTargets[c];
+                    seq.mapSequence(tId, tdbr->getDbKey(tId), tdbr->getData(tId, thread_idx), tdbr->getSeqLen(tId));
+                    char *dst = gpuData.data() + gpuOffsets[gpuRank[c]];
+                    const int L = seq.L;
+                    // f[0..L-1] behind the head state
+                    memcpy(dst + 1, seq.numSequence, L);
+                    dinucEncodeReverse(&seq);
+                    dst[0] = (char) seq.numSequence[0];
+                }
+            }
+            gpuDb = RnaSmithWaterman::gpuDbLoad(gpuData.data(), gpuOffsets.data(), gpuLengths.data(), gpuN, gpuTotal, subMat.alphabetSize);
+        }
+        if (gpuDb) {
+            Debug(Debug::INFO) << "GPU database: " << gpuN << " of " << gpuHit << " hit targets, " << gpuTotal
+                               << " residues, loaded once for all queries and both strands\n";
+            Debug(Debug::INFO) << "Time for GPU database: " << gpuTimer.lap() << "\n";
+        } else {
+            Debug(Debug::INFO) << "GPU database not loaded (" << gpuN << " hit targets, " << gpuTotal
+                               << " residues): each query uploads its own hits, or is aligned on the CPU if they do not fit\n";
+            gpuData.clear(); gpuData.shrink_to_fit();
+        }
+    }
 
     for (size_t i = 0; i < iterations; i++) {
         size_t start = (i * flushSize);
@@ -315,6 +472,17 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
             const char *words[10];
 
+            // --gpu-sw: targets of the current block of hits and their forward pass results
+            Sequence preSeq(maxSeqLen, targetSeqType, &subMat, 0, false, compBiasCorrection);
+            std::vector<unsigned char> preBuf;
+            std::vector<size_t> preOff;
+            std::vector<int32_t> preLen;
+            std::vector<int> preSlot;
+            std::vector<const unsigned char *> prePtr;
+            std::vector<s_align> preOut;
+            std::vector<int32_t> preGid;   // entry of each block target in the GPU database
+            std::vector<unsigned char> preCpu;   // 1: no forward pass from the GPU database, aligned on the CPU
+
 #pragma omp for schedule(dynamic, 5) reduction(+: alignmentsNum, totalPassedNum)
             for (size_t id = start; id < (start + bucketSize); id++) {
                 progress.updateProgress();
@@ -343,7 +511,78 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
                 size_t passedNum = 0;
                 unsigned int rejected = 0;
+                size_t preIdx = 0;
+                preSlot.clear();
                 while (*data != '\0' && passedNum < maxAccept && rejected < maxReject) {
+                    if (swipeMode != 0 && preIdx == preSlot.size()) {
+                        // forward pass of the next block of hits
+                        preIdx = 0;
+                        preSlot.clear(); preBuf.clear(); preOff.clear(); preLen.clear();
+                        preGid.clear(); preCpu.clear();
+                        char *scan = data;
+                        while (*scan != '\0' && preSlot.size() < preMaxHits && preBuf.size() < preMaxRes) {
+                            Util::parseKey(scan, buffer);
+                            const unsigned int preKey = (unsigned int)strtoul(buffer, NULL, 10);
+                            scan = Util::skipLine(scan);
+                            int slot = -1;
+                            const size_t preId = tdbr->getId(preKey);
+                            if (gpuDb) {
+                                // loaded targets are not read here; one that is not loaded keeps slot -1 and is
+                                // aligned on the CPU
+                                std::vector<unsigned int>::const_iterator it = std::lower_bound(gpuTargets.begin(), gpuTargets.end(), (unsigned int) preId);
+                                if (preId != UINT_MAX && it != gpuTargets.end() && *it == preId) {
+                                    const int32_t gid = gpuRank[it - gpuTargets.begin()];
+                                    const int32_t preL = gpuLengths[gid] - 1;
+                                    const bool preIdentity = (queryDbKey == preKey && (includeIdentity || sameQTDB));
+                                    if (preIdentity == false
+                                        && Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(preL))) {
+                                        slot = static_cast<int>(preGid.size());
+                                        preGid.push_back(gid);
+                                        preLen.push_back(preL);
+                                    }
+                                }
+                                preSlot.push_back(slot);
+                                continue;
+                            }
+                            char *preData = tdbr->getData(preId, thread_idx);
+                            if (preData != NULL) {
+                                preSeq.mapSequence(preId, preKey, preData, tdbr->getSeqLen(preId));
+                                if (reverse) {
+                                    dinucEncodeReverse(&preSeq);
+                                }
+                                const bool preIdentity = (queryDbKey == preKey && (includeIdentity || sameQTDB));
+                                if (preIdentity == false && preSeq.L > 0
+                                    && Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(preSeq.L))) {
+                                    slot = static_cast<int>(preOff.size());
+                                    preOff.push_back(preBuf.size());
+                                    preLen.push_back(preSeq.L);
+                                    preBuf.insert(preBuf.end(), preSeq.numSequence, preSeq.numSequence + preSeq.L);
+                                }
+                            }
+                            preSlot.push_back(slot);
+                        }
+                        prePtr.resize(preOff.size());
+                        for (size_t pi = 0; pi < preOff.size(); ++pi) {
+                            prePtr[pi] = preBuf.data() + preOff[pi];
+                        }
+                        preOut.resize(gpuDb ? preGid.size() : preOff.size());
+                        if (gpuDb) {
+                            // scored against the database loaded once
+                            preCpu.assign(preGid.size(), 1);
+                            if (preGid.empty() == false) {
+                                matcher.gpuForwardDb(preGid.data(), preGid.size(), reverse ? 0 : 1, reverse ? 1 : 0,
+                                                     preOut.data(), preCpu.data());
+                            }
+                        } else if (preOff.empty() == false) {
+                            if (gpuSw == 0) {
+                                matcher.swipeForward(prePtr.data(), preLen.data(), preOff.size(), preOut.data());
+                            } else if (matcher.gpuForward(prePtr.data(), preLen.data(), preOff.size(), preOut.data()) == false) {
+                                Debug(Debug::ERROR) << "--gpu-sw needs a riboseek built with CUDA or Metal\n";
+                                EXIT(EXIT_FAILURE);
+                            }
+                        }
+                    }
+                    const int mySlot = (swipeMode != 0) ? preSlot[preIdx++] : -1;
                     Util::parseKey(data, buffer);
                     const unsigned int dbKey = (unsigned int)strtoul(buffer, NULL, 10);
                     size_t elements = Util::getWordsOfLine(data, words, 10);
@@ -357,28 +596,38 @@ int rnaalign(int argc, const char **argv, const Command &command) {
                     }
                     data = Util::skipLine(data);
 
-                    size_t dbId = tdbr->getId(dbKey);
-                    char *dbSeqData = tdbr->getData(dbId, thread_idx);
-                    if (dbSeqData == NULL) {
-                        Debug(Debug::ERROR) << "Sequence " << dbKey
-                                            << " is required in the prefiltering, but is not contained in the target sequence database!\n";
-                        EXIT(EXIT_FAILURE);
-                    }
-                    dbSeq.mapSequence(dbId, dbKey, dbSeqData, tdbr->getSeqLen(dbId));
-                    if (reverse) {
-                        dinucEncodeReverse(&dbSeq);
-                    }
+                    // forward pass from the GPU database: such a target is not the query itself and can be covered
+                    // (checked when its block was put together)
+                    const bool gpuScored = (gpuDb && mySlot >= 0 && preCpu[mySlot] == 0);
+                    bool isIdentity = false;
+                    RnaMatcher::result_t res;
+                    // a rejected forward pass needs no target sequence
+                    if (gpuScored == false
+                        || matcher.getRejectedResult(dbKey, preLen[mySlot], covMode, covThr, evalThr, swMode, preOut[mySlot], res) == false) {
+                        size_t dbId = tdbr->getId(dbKey);
+                        char *dbSeqData = tdbr->getData(dbId, thread_idx);
+                        if (dbSeqData == NULL) {
+                            Debug(Debug::ERROR) << "Sequence " << dbKey
+                                                << " is required in the prefiltering, but is not contained in the target sequence database!\n";
+                            EXIT(EXIT_FAILURE);
+                        }
+                        dbSeq.mapSequence(dbId, dbKey, dbSeqData, tdbr->getSeqLen(dbId));
+                        if (reverse) {
+                            dinucEncodeReverse(&dbSeq);
+                        }
 
-                    if (Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(dbSeq.L)) == false) {
-                        rejected++;
-                        continue;
+                        if (Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(dbSeq.L)) == false) {
+                            rejected++;
+                            continue;
+                        }
+
+                        isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
+
+                        const s_align *pre = (mySlot >= 0 && isIdentity == false && (gpuDb == false || gpuScored)) ? &preOut[mySlot] : NULL;
+                        res = matcher.getSWResult(&dbSeq, static_cast<int>(diagonal), isReverse,
+                                                  covMode, covThr, evalThr, swMode, seqIdMode,
+                                                  isIdentity, false, reverse, pre);
                     }
-
-                    const bool isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
-
-                    RnaMatcher::result_t res = matcher.getSWResult(&dbSeq, static_cast<int>(diagonal), isReverse,
-                                                                    covMode, covThr, evalThr, swMode, seqIdMode,
-                                                                    isIdentity, false, reverse);
                     alignmentsNum++;
 
                     if (isIdentity) {
@@ -529,6 +778,9 @@ int rnaalign(int argc, const char **argv, const Command &command) {
 
     if (realign_m != NULL) {
         delete realign_m;
+    }
+    if (gpuDb) {
+        RnaSmithWaterman::gpuDbFree();
     }
 
     dbw.close();

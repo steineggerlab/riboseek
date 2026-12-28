@@ -223,7 +223,7 @@ public:
                         const double filters,
                         RnaEvalueComputation * filterd,
                         const int covMode, const float covThr, const float correlationScoreWeight,
-                        const int32_t maskLen, const bool reverse=false);
+                        const int32_t maskLen, const bool reverse=false, const s_align *pre = NULL);
 
 
     /*!	@function computed ungapped alignment score
@@ -256,6 +256,37 @@ public:
    mat is the pointer to the array {2, -2, -2, -2, -2, 2, -2, -2, -2, -2, 2, -2, -2, -2, -2, 2}
    */
     void ssw_init(const Sequence *q, const int8_t *mat, const BaseMatrix *m);
+
+    // SWIPE forward pass: score, target end and query end of the best local alignment of the query set by
+    // ssw_init against n targets, computed several targets per SIMD register. out[i] holds what
+    // alignScoreEndPos returns for target i (score2/ref_end2, which nothing reads, are left at 0/-1) and can be
+    // handed to ssw_align as its precomputed forward pass.
+    // Forward pass on the GPU (libmarv Smith-Waterman with end positions) for n targets; same output as
+    // swipeForward. Returns false when this build has no CUDA GPU support (out is then not filled).
+    bool gpuForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                    uint8_t gapOpen, uint8_t gapExtend, s_align *out);
+    // GPU database shared by all queries of a run (as the MMseqs2 GPU prefilter does it): n encoded targets in the
+    // libmarv layout (by increasing length, each padded to a multiple of 4; offsets has n + 1 entries), uploaded once.
+    // The buffers must stay alive until gpuDbFree. Returns false without CUDA support or when the upload fails.
+    static bool gpuDbLoad(char *data, size_t *offsets, int32_t *lengths, size_t n, size_t total, int alphabetSize);
+    static void gpuDbFree();
+    // --gpu-sw-mem: bytes of GPU memory for target sequences (0 = all free); set before the first GPU call
+    static void gpuSetMemLimit(size_t bytes);
+    // Forward pass of the current query against the n targets ids[] of the loaded GPU database (ids = positions in
+    // the loaded layout). The targets are not read on the host. onCpu[i] is set to 1 for a target the GPU gave no
+    // usable result for (id -1, not returned, or a score the word kernel cannot hold): the caller aligns it on the
+    // CPU; out[i] is then not a valid forward pass.
+    // One loaded entry holds a target for both query strands: the first state of the reverse-strand encoding, then
+    // the forward-strand encoding. The GPU aligns the states of an entry without its first skip and its last trim
+    // ones (forward strand: 1, 0; reverse strand: 0, 1) and reports end positions within them. Output as gpuForward.
+    bool gpuForwardDb(const int32_t *ids, size_t n, uint8_t gapOpen, uint8_t gapExtend, int skip, int trim,
+                      s_align *out, unsigned char *onCpu);
+    // Whether ssw_align returns "no alignment" for the forward pass fwd of a target of db_length states, which it
+    // decides without reading the target.
+    bool forwardRejected(const s_align &fwd, int32_t db_length, const uint8_t alignmentMode, const double evalueThr,
+                         RnaEvalueComputation *evaluer, const int covMode, const float covThr);
+    void swipeForward(const unsigned char *const *dbSeqs, const int32_t *dbLens, size_t n,
+                      uint8_t gapOpen, uint8_t gapExtend, s_align *out);
 
     static char cigar_int_to_op (uint32_t cigar_int);
 
@@ -332,7 +363,7 @@ private:
                         const double filters,
                         RnaEvalueComputation * filterd,
                         const int covMode, const float covThr, const float correlationScoreWeight,
-                        const int32_t maskLen, const bool reverse=false);
+                        const int32_t maskLen, const bool reverse=false, const s_align *pre = NULL);
 
     /* Striped Smith-Waterman
      Record the highest score of each reference position.

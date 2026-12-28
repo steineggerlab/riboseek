@@ -99,6 +99,10 @@ struct ScoreEndposSearch{
 
     GpuDatabase* gpuDatabase;
 
+    //view of the stored subjects for the next execute (see OneToAllInputDataPSSM), Smith-Waterman only
+    int subjectSkip = 0;
+    int subjectTrim = 0;
+
     ScoreEndposSearch(GpuDatabase& gpuDatabase_, int kernelOutputArraySize_, int topNSize_, int maxNumQueries_ = 1);
 
     ~ScoreEndposSearch();

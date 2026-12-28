@@ -44,6 +44,32 @@ struct SearchWorkspaceCache {
         s->releaseQueryResources();
         if (maxBytes && s->workspaceBytes() <= maxBytes) search = std::move(s);
     }
+
+    // score + end position search workspace, kept between calls on the same database: building one allocates the
+    // kernel output arrays on the GPU, which costs far more than a search of a short hit list
+    std::unique_ptr<libmarv::ScoreEndposSearch> endpos;
+    libmarv::GpuDatabase* endposDb = nullptr;
+    int endposMaxTopN = 0;
+
+    libmarv::ScoreEndposSearch& acquireEndpos(libmarv::GpuDatabase& db, int outputSize, int topN, int queries) {
+        const int effectiveTopN = int(std::min(size_t(topN), db.getNumSequences()));
+        if (!(endpos && endposDb == &db && endposMaxTopN >= effectiveTopN && endpos->maxNumQueries == queries)) {
+            endpos.reset();
+            // room for later calls with a longer result list
+            const int capacity = int(std::max(size_t(effectiveTopN), std::min(db.getNumSequences(), size_t(1) << 22)));
+            endpos = std::make_unique<libmarv::ScoreEndposSearch>(db, outputSize, capacity, queries);
+            endposDb = &db;
+            endposMaxTopN = capacity;
+        }
+        endpos->topNSize = effectiveTopN;
+        return *endpos;
+    }
+    void resetAll() {
+        search.reset();
+        endpos.reset();
+        endposDb = nullptr;
+        endposMaxTopN = 0;
+    }
 };
 
 std::vector<Marv::Stats> convertSearchResultToMarvResults(
@@ -263,7 +289,10 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     int gex,
     bool /*int8IsAllowed*/,
     bool handleOverflows,
-    std::vector<libmarv::ReferenceIdT>* subsetIdsPtr //nullptr if unused
+    std::vector<libmarv::ReferenceIdT>* subsetIdsPtr, //nullptr if unused
+    SearchWorkspaceCache* workspaceCache = nullptr, //keeps the search workspace between calls
+    int subjectSkip = 0, //view of the stored subjects, see Marv::search_scoreEndpos
+    int subjectTrim = 0
 ){
     const std::vector<int>& deviceIds = gpuDatabase.getDeviceIds();
     
@@ -317,7 +346,14 @@ std::vector<libmarv::SearchResult> do_search_scoreEndpos_impl(
     }
 
     constexpr int kernelOutputArraySize = 10'000'000;
-    libmarv::ScoreEndposSearch scoreEndposSearch(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    std::unique_ptr<libmarv::ScoreEndposSearch> ownedSearch;
+    if(workspaceCache == nullptr){
+        ownedSearch = std::make_unique<libmarv::ScoreEndposSearch>(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    }
+    libmarv::ScoreEndposSearch& scoreEndposSearch = (workspaceCache == nullptr)
+        ? *ownedSearch : workspaceCache->acquireEndpos(gpuDatabase, kernelOutputArraySize, topNSize, numQueries);
+    scoreEndposSearch.subjectSkip = subjectSkip;
+    scoreEndposSearch.subjectTrim = subjectTrim;
 
 
     auto overflowSettings = libmarv::OverflowSettings::withoutOverflowCorrection();
@@ -529,7 +565,7 @@ Marv::Marv(size_t dbEntries, int alphabetSize, const MemoryConfig& config)
                                  + " rows (MARV_PSSM_ROWS) but the alphabet has " + std::to_string(alphabetSize) + " letters");
     }
 #endif
-    std::vector<int> deviceIds = getDeviceIds();
+    std::vector<int> deviceIds = config.deviceIds.empty() ? getDeviceIds() : config.deviceIds;
     helpers::PeerAccess peerAccess(deviceIds, false);
     peerAccess.enableAllPeerAccesses();
 
@@ -560,7 +596,7 @@ Marv::~Marv() {
 }
 
 void Marv::releaseSearchWorkspace() {
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
 }
 
 std::vector<int> Marv::getDeviceIds() {
@@ -637,8 +673,47 @@ void Marv::setDbWithAllocation(void* dbhandle, const std::string& allocationinfo
 
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
     // OpaqueAllocationManager* manager = static_cast<OpaqueAllocationManager*>(allocationhandle);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
     gpuDatabase->setDatabase(dbPtr, allocations_remote);
+}
+
+size_t Marv::freeGpuMemory() {
+    // the smallest of all devices a Marv uses: it splits a database over them
+    int num = 0;
+    if (cudaGetDeviceCount(&num) != cudaSuccess || num <= 0) {
+        return 0;
+    }
+    int current = 0;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        return 0;
+    }
+    size_t smallest = SIZE_MAX;
+    for (int i = 0; i < num; i++) {
+        size_t freeMem = 0, totalMem = 0;
+        if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+            freeMem = 0;
+        }
+        smallest = std::min(smallest, freeMem);
+    }
+    cudaSetDevice(current);
+    return smallest;
+}
+
+size_t Marv::freeGpuMemory(int device) {
+    int current = 0;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        return 0;
+    }
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+        freeMem = 0;
+    }
+    cudaSetDevice(current);
+    return freeMem;
+}
+
+void Marv::freeDb(void* dbhandle) {
+    delete static_cast<libmarv::MMseqsDB*>(dbhandle);
 }
 
 void Marv::setDb(void* dbhandle) {
@@ -646,7 +721,7 @@ void Marv::setDb(void* dbhandle) {
     auto doNothingDeleter = [](libmarv::MMseqsDB*){ /* do nothing */ };
     std::shared_ptr<libmarv::MMseqsDB> dbPtr(static_cast<libmarv::MMseqsDB*>(db), doNothingDeleter);
     libmarv::GpuDatabase* gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
-    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->search.reset();
+    static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr)->resetAll();
     gpuDatabase->setDatabase(dbPtr);
 }
 
@@ -832,7 +907,9 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
     int gex,
     bool int8IsAllowed,
     bool handleOverflows,
-    std::vector<std::int32_t>* subsetIdsPtr_ //nullptr if unused
+    std::vector<std::int32_t>* subsetIdsPtr_, //nullptr if unused
+    int subjectSkip,
+    int subjectTrim
 ){
     libmarv::GpuDatabase* const gpuDatabase = static_cast<libmarv::GpuDatabase*>(gpuDatabaseVoidPtr);
     libmarv::ScanType scanType = mapCswScanType(alignmentType);
@@ -840,6 +917,10 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
     static_assert(std::is_same_v<libmarv::ReferenceIdT, std::int32_t>);
     std::vector<libmarv::ReferenceIdT>* subsetIdsPtr = reinterpret_cast<std::vector<libmarv::ReferenceIdT>*>(subsetIdsPtr_);
     const int numQueries = queries.size();
+    if((subjectSkip != 0 || subjectTrim != 0)
+        && (scanType != libmarv::ScanType::SW_Endpos || subjectSkip < 0 || subjectSkip > 3 || subjectTrim < 0)){
+        throw std::runtime_error("subject views need the Smith-Waterman end position search, a skip of 0..3 and a trim >= 0");
+    }
 
     std::vector<std::string_view> queryViews(numQueries);
     for(int i = 0; i < numQueries; i++){
@@ -856,7 +937,10 @@ std::vector<Marv::Stats> Marv::search_scoreEndpos(
         gex,
         int8IsAllowed,
         handleOverflows,
-        subsetIdsPtr
+        subsetIdsPtr,
+        static_cast<SearchWorkspaceCache*>(searchWorkspaceVoidPtr),
+        subjectSkip,
+        subjectTrim
     );
 
     std::vector<Marv::Stats> marvStatsVector = convertSearchResultToMarvResults(
@@ -881,14 +965,16 @@ Marv::Stats Marv::search_scoreEndpos(
     int gex,
     bool int8IsAllowed,
     bool handleOverflows,
-    std::vector<std::int32_t>* subsetIdsPtr_ //nullptr if unused
+    std::vector<std::int32_t>* subsetIdsPtr_, //nullptr if unused
+    int subjectSkip,
+    int subjectTrim
 ){
     auto statsvector = search_scoreEndpos(
         results,
         std::vector<const char*>{query},
         std::vector<int>{queryLength},
         std::vector<int8_t*>{queryPssm}, 
-        topNSize, alignmentType, gop, gex, int8IsAllowed, handleOverflows, subsetIdsPtr_
+        topNSize, alignmentType, gop, gex, int8IsAllowed, handleOverflows, subsetIdsPtr_, subjectSkip, subjectTrim
     );
     return statsvector[0];
 }

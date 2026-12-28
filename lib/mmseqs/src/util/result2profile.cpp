@@ -277,6 +277,13 @@ int result2profile(int argc, const char **argv, const Command &command, bool ret
                     if (DBReader<unsigned int>::getExtendedDbtype(tDbr->getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU) {
                         char *dbSeqData = tDbr->getDataUncompressed(edgeId) + ctxStart;
                         memcpy(edgeSequence.numSequence, dbSeqData, edgeSequence.L);
+                        // masked residues (lowercase input, --mask, --mask-lower-case) are stored as code + 32:
+                        // unmask them as Sequence::mapSequence does
+                        for (int pos = 0; pos < edgeSequence.L; pos++) {
+                            if (edgeSequence.numSequence[pos] >= 32) {
+                                edgeSequence.numSequence[pos] -= 32;
+                            }
+                        }
                         if (reverseHit) {
                             unsigned char *numSequence = edgeSequence.numSequence;
                             unsigned int i = edgeSequence.L - 1;

@@ -21,6 +21,7 @@ public:
         size_t maxBatchBytes = 128ull * 1024 * 1024;
         size_t maxBatchSequences = 10'000'000;
         size_t maxCachedQueryBytes = 512ull * 1024 * 1024; // score-only workspace kept between searches, 0 disables
+        std::vector<int> deviceIds; // devices this Marv uses (CUDA backend); empty: all of getDeviceIds()
     };
     Marv(size_t dbEntries, int alphabetSize);
     Marv(size_t dbEntries, int alphabetSize, const MemoryConfig& memoryConfig);
@@ -31,6 +32,12 @@ public:
     void* loadDb(char* data, size_t* offset, int32_t* length, size_t dbByteSize);
     void* loadDb(char* data, size_t dbByteSize, void* otherdb);
     void setDb(void* dbhandle);
+    // release a handle returned by loadDb(data, offset, length, size) (CUDA backend); the Marv using it must be gone
+    static void freeDb(void* dbhandle);
+    // free memory of the current GPU in bytes (CUDA backend), 0 if it cannot be read
+    static size_t freeGpuMemory();
+    // the same for one device
+    static size_t freeGpuMemory(int device);
     void setDbWithAllocation(void* dbhandle, const std::string& allocationinfo);
     std::string getDbMemoryHandle();
 
@@ -118,7 +125,12 @@ public:
         int gex,
         bool int8IsAllowed, // allow alignments in 8-bit precision. automatic fallback to greater precision if 8-bit is not available
         bool handleOverflows, // recompute overflows (currently this means retry 8-bit alignments with 16-bit)
-        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr //. dont search full database, but only the db sequences with subsetids. nullptr if unused
+        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr, //. dont search full database, but only the db sequences with subsetids. nullptr if unused
+        // View of every stored target (SMITH_WATERMAN_ENDPOS only): the first subjectSkip (0..3)
+        // and the last subjectTrim letters of a target are not aligned, and dbEndPos is a position in the view.
+        // One stored copy of a target can so be searched as two sequences that differ at their ends.
+        int subjectSkip = 0,
+        int subjectTrim = 0
     );
 
     Marv::Stats search_scoreEndpos(
@@ -132,7 +144,9 @@ public:
         int gex,
         bool int8IsAllowed,
         bool handleOverflows,
-        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr //nullptr if unused
+        std::vector<std::int32_t>* subsetIdsPtr_ = nullptr, //nullptr if unused
+        int subjectSkip = 0, // see the overload above
+        int subjectTrim = 0
     );
 
     /*
