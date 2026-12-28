@@ -565,7 +565,7 @@ Marv::Marv(size_t dbEntries, int alphabetSize, const MemoryConfig& config)
                                  + " rows (MARV_PSSM_ROWS) but the alphabet has " + std::to_string(alphabetSize) + " letters");
     }
 #endif
-    std::vector<int> deviceIds = getDeviceIds();
+    std::vector<int> deviceIds = config.deviceIds.empty() ? getDeviceIds() : config.deviceIds;
     helpers::PeerAccess peerAccess(deviceIds, false);
     peerAccess.enableAllPeerAccesses();
 
@@ -697,6 +697,19 @@ size_t Marv::freeGpuMemory() {
     }
     cudaSetDevice(current);
     return smallest;
+}
+
+size_t Marv::freeGpuMemory(int device) {
+    int current = 0;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        return 0;
+    }
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+        freeMem = 0;
+    }
+    cudaSetDevice(current);
+    return freeMem;
 }
 
 void Marv::freeDb(void* dbhandle) {

@@ -21,6 +21,7 @@ public:
         size_t maxBatchBytes = 128ull * 1024 * 1024;
         size_t maxBatchSequences = 10'000'000;
         size_t maxCachedQueryBytes = 512ull * 1024 * 1024; // score-only workspace kept between searches, 0 disables
+        std::vector<int> deviceIds; // devices this Marv uses (CUDA backend); empty: all of getDeviceIds()
     };
     Marv(size_t dbEntries, int alphabetSize);
     Marv(size_t dbEntries, int alphabetSize, const MemoryConfig& memoryConfig);
@@ -35,6 +36,8 @@ public:
     static void freeDb(void* dbhandle);
     // free memory of the current GPU in bytes (CUDA backend), 0 if it cannot be read
     static size_t freeGpuMemory();
+    // the same for one device
+    static size_t freeGpuMemory(int device);
     void setDbWithAllocation(void* dbhandle, const std::string& allocationinfo);
     std::string getDbMemoryHandle();
 

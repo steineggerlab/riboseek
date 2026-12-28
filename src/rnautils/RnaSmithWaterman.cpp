@@ -2094,7 +2094,14 @@ void RnaSmithWaterman::swipeForward(const unsigned char *const *dbSeqs, const in
 #if defined(HAVE_CUDA)
 #include "marv.h"
 #include <mutex>
+// GPU Smith-Waterman uses the first device only, as libmarv does for a search in a subset of a database (with
+// several devices it would gather the subset on the host for every call). A Marv is therefore made for that one
+// device, and one GPU job runs at a time: the calling threads queue at the mutex.
 static std::mutex rnaGpuForwardMutex;
+static int rnaGpuDevice() {
+    static const std::vector<int> devices = Marv::getDeviceIds();
+    return devices.empty() ? -1 : devices[0];
+}
 static Marv *rnaNewMarv(size_t n, int alphabetSize);
 static bool rnaGpuFits(size_t n, size_t total);
 #endif
@@ -2232,7 +2239,9 @@ void RnaSmithWaterman::gpuSetMemLimit(size_t bytes) {
 }
 #if defined(HAVE_CUDA)
 static Marv *rnaNewMarv(size_t n, int alphabetSize) {
-    return new Marv(n, alphabetSize);
+    Marv::MemoryConfig config;
+    config.deviceIds.push_back(rnaGpuDevice());
+    return new Marv(n, alphabetSize, config);
 }
 // Whether n targets of `total` residues can be held whole on the GPU, within --gpu-sw-mem. A database that does not
 // fit is never handed to libmarv: it would stream it in batches, and that path returned wrong scores for long
@@ -2243,7 +2252,10 @@ static bool rnaGpuFits(size_t n, size_t total) {
     if (rnaGpuMemLimit != 0 && bytes > rnaGpuMemLimit) {
         return false;
     }
-    const size_t freeMem = Marv::freeGpuMemory();
+    if (rnaGpuDevice() < 0) {
+        return false;
+    }
+    const size_t freeMem = Marv::freeGpuMemory(rnaGpuDevice());
     return freeMem > reserve && bytes <= freeMem - reserve;
 }
 #endif
