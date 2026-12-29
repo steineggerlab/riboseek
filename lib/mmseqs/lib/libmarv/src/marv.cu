@@ -712,6 +712,11 @@ size_t Marv::freeGpuMemory(int device) {
     return freeMem;
 }
 
+size_t Marv::residentDbLimit(int device) {
+    // as GpuDatabase::hostDbFitsInMemory, and no array of the database may exceed one buffer of the backend
+    return std::min(libmarv::GpuDatabase::hostDbLimit(device), marvBackendMaxBufferLength());
+}
+
 void Marv::freeDb(void* dbhandle) {
     delete static_cast<libmarv::MMseqsDB*>(dbhandle);
 }

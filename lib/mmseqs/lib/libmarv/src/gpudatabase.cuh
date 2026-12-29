@@ -226,6 +226,11 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
 
         // check if DB fits in host memory
         bool hostDbFitsInMemory() const;
+    public:
+        // Largest host database (sequence bytes plus the lengths and offsets of its sequences) used in place on a device
+        // that reads host memory: the total of the device less a reserve. A larger one is streamed in batches.
+        static size_t hostDbLimit(int deviceId);
+    private:
 
         void resetDatabaseState();
         void makeReady();

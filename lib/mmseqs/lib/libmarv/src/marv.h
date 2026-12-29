@@ -38,6 +38,11 @@ public:
     static size_t freeGpuMemory();
     // the same for one device
     static size_t freeGpuMemory(int device);
+    // Largest database a backend that reads host memory (Metal) searches in place on a device: its sequence bytes plus
+    // residentDbBytesPerSequence for every sequence must not exceed it. A larger database is streamed in batches;
+    // a caller that wants every part of a database searched in place splits it below this limit.
+    static size_t residentDbLimit(int device);
+    static const size_t residentDbBytesPerSequence = sizeof(int32_t) + sizeof(size_t);
     void setDbWithAllocation(void* dbhandle, const std::string& allocationinfo);
     std::string getDbMemoryHandle();
 

@@ -187,17 +187,30 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat,
         }
         cudaSetDevice(deviceIds[0]); // Reset to first device
 #else
-        // Apple GPUs share system memory, and libmarv streams a database that does not fit in batches
-        totalFreeMem = SIZE_MAX / 2;
+        // An Apple GPU shares the system memory and searches a database in place, from the page cache. The database is
+        // split here as for the other devices, into chunks libmarv keeps in place: below the free memory and below
+        // the limit above which libmarv would stream a database in batches.
+        totalFreeMem = Marv::freeGpuMemory(deviceIds.empty() ? 0 : deviceIds[0]);
+        totalGpuMem = Marv::residentDbLimit(deviceIds.empty() ? 0 : deviceIds[0]);
 #endif
-        
+
         // Estimate database size (sequence data + overhead for GPU structures)
         size_t dbDataSize = tdbr->getDataSizeForFile(0);
         // GPU overhead: ~1x for database data
         size_t estimatedGpuUsage = dbDataSize;
-        
+
         // Use 80% of available free memory as usable, leave headroom for kernels and temp storage
         size_t usableGpuMem = (size_t)(totalFreeMem * 0.8);
+#ifdef HAVE_METAL
+        // the lengths and offsets of the sequences are searched in place with them
+        const size_t bytesPerSequence = Marv::residentDbBytesPerSequence;
+        estimatedGpuUsage += tdbr->getSize() * bytesPerSequence;
+        usableGpuMem = std::min(usableGpuMem, totalGpuMem);
+        if (usableGpuMem == 0) {
+            Debug(Debug::WARNING) << "Could not read the memory available to the GPU. The database is not split.\n";
+            usableGpuMem = SIZE_MAX;
+        }
+#endif
         
         if (estimatedGpuUsage > usableGpuMem) {
             // Database is too large, need to split into chunks
@@ -215,6 +228,32 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat,
                     dbChunks.push_back({startIdx, startIdx + domainSize});
                 }
             }
+#ifdef HAVE_METAL
+            // The split is by residues: more chunks until the largest one, with its lengths and offsets, fits
+            while (true) {
+                size_t largest = 0;
+                for (size_t i = 0; i < dbChunks.size(); i++) {
+                    const size_t first = dbChunks[i].first, last = dbChunks[i].second;
+                    largest = std::max(largest, (offsets[last] - offsets[first]) + (last - first) * bytesPerSequence);
+                }
+                if (largest <= usableGpuMem || numChunks >= tdbr->getSize()) {
+                    if (largest > usableGpuMem) {
+                        Debug(Debug::WARNING) << "A database sequence exceeds the memory available to the GPU\n";
+                    }
+                    break;
+                }
+                numChunks = std::min(tdbr->getSize(), std::max(numChunks + 1, (size_t)((double)numChunks * largest / usableGpuMem) + 1));
+                dbChunks.clear();
+                for (size_t chunk = 0; chunk < numChunks; chunk++) {
+                    size_t startIdx = 0;
+                    size_t domainSize = 0;
+                    tdbr->decomposeDomainByAminoAcid(chunk, numChunks, &startIdx, &domainSize);
+                    if (startIdx < tdbr->getSize()) {
+                        dbChunks.push_back({startIdx, startIdx + domainSize});
+                    }
+                }
+            }
+#endif
             numChunks = dbChunks.size();
         } else {
             // Database fits in GPU memory, single chunk
@@ -270,6 +309,9 @@ void runFilterOnGpu(Parameters & par, BaseMatrix * subMat,
             }
         }
     }
+#else
+    // the Apple GPU reads host memory in place
+    prefetchChunks = false;
 #endif
     std::thread prefetcher;
 

@@ -1561,18 +1561,23 @@ LIBMARV_NAMESPACE_WITH_NESTING_BEGIN
         return true;
     }
 
+    size_t GpuDatabase::hostDbLimit(int deviceId) {
+        const size_t reserve = size_t(4) << 30;
+        RevertDeviceId rdi{};
+        size_t freeMem = 0, totalMem = 0;
+        if(cudaSetDevice(deviceId) != cudaSuccess || cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess){
+            return 0;
+        }
+        return (totalMem > reserve) ? totalMem - reserve : 0;
+    }
+
     // check if DB fits in host memory
     bool GpuDatabase::hostDbFitsInMemory() const {
         const auto& data = fullHostDB.getData();
         const size_t dbBytes = data.numChars()
             + data.numSequences() * (sizeof(SequenceLengthT) + sizeof(size_t));
-        const size_t reserve = size_t(4) << 30;
-        RevertDeviceId rdi{};
         for(int id : deviceIds){
-            cudaSetDevice(id);
-            size_t freeMem = 0, totalMem = 0;
-            cudaMemGetInfo(&freeMem, &totalMem);
-            if(dbBytes > memoryConfig.maxGpuMem || dbBytes + reserve > totalMem){
+            if(dbBytes > memoryConfig.maxGpuMem || dbBytes > hostDbLimit(id)){
                 return false;
             }
         }
